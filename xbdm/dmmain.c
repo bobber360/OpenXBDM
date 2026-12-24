@@ -62,7 +62,7 @@ VOID ResolveData()
 	XexGetProcedureAddress(g_dmGlobals.hXam, 421, &XamLoaderLaunchTitleEx);
 }
 
-BOOL DmDllMain()
+__declspec(noinline) BOOL DmDllMain()
 {
 #ifdef _DEBUG
 	DWORD nop = 0x60000000;
@@ -123,13 +123,13 @@ BOOL DmDllMain()
 	if(FAILED(XexGetModuleHandle("xboxkrnl.exe", &g_dmGlobals.hKernel)))
 	{
 		DbgPrint("[xbdm] Failed to get kernel handle\n");
-		DebugBreak();
+		DM_NOP // DmpBoot cleans up
 		return FALSE;
 	}
 	if(FAILED(XexGetModuleHandle("xam.xex", &g_dmGlobals.hXam)))
 	{
 		DbgPrint("[xbdm] Failed to get xam handle\n");
-		DebugBreak();
+		DM_NOP
 		return FALSE;
 	}
 	if(FAILED(XexGetModuleHandle("launch.xex", &g_dmGlobals.hDashlaunch)))
@@ -138,7 +138,7 @@ BOOL DmDllMain()
 
 		// Only fail in jtag build
 #ifndef _DEBUG
-		DebugBreak();
+		DM_NOP
 		return FALSE;
 #else
 		DbgPrint("[xbdm] hooking the trap handler (DEVKIT)\n");
@@ -153,7 +153,7 @@ BOOL DmDllMain()
 		
 		// Only fail in jtag build
 #ifndef _DEBUG
-		DebugBreak();
+		DM_NOP
 		return FALSE;
 #endif
 	}
@@ -208,7 +208,7 @@ BOOL DmDllMain()
 BOOL APIENTRY DllMain(HANDLE hModule, DWORD dwReason, LPVOID lpReserved)
 {
 	if(dwReason == DLL_PROCESS_ATTACH)
-		return DmDllMain();
+		return DmpBoot();
 	
 	return TRUE;
 }

@@ -154,6 +154,8 @@ typedef struct _DMCR
 	DWORD CurrentRegister;
 } DMCR;
 
+extern DMCONN rgdmc[CONNECTION_MAX];
+extern SOCKET sockName;
 extern char *rgszDumpMode[];
 extern DMCMD rgbcmd[];
 extern int cchcmd;
@@ -166,11 +168,17 @@ int SendHrSzResp(SOCKET s, HRESULT hr, LPCSTR szResp, LPSTR szBuf);
 LPCSTR SzStdResponse(HRESULT hr);
 VOID FStopServ();
 
+// dmmain.c
+BOOL DmDllMain();
+
 // dmextra.c
 LPCSTR SzNextCommand(DWORD *pi);
 VOID DoPluginCommand(PDMCONN pdmc, DWORD cch, LPSTR sz, LPSTR szResp, DWORD cchResp,
 	LPSTR szUnknown);
 VOID DmpReturnToFirmware(DWORD dwHow);
+VOID DmpServerPause(DWORD dwIdle);
+VOID DmpNetFailed();
+BOOL DmpBoot();
 
 // coz.c
 VOID CozListObjects(LPCSTR szDirectory, SOCKET s);

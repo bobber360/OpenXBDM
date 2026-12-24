@@ -65,7 +65,7 @@ HRESULT FFileNameToObName(LPCSTR szFileName, CHAR *szObName, DWORD cchObName)
 	if(!strcmpi(szName, "F") || !strcmpi(szName, "SMB"))
 	{
 		DbgPrint("[xbdm] SMB not supported yet!\n");
-		DebugBreak();
+		DM_NOP // was DebugBreak: asking for F: from the PC stopped the console
 	}
 
 	oszName[0] = 0;

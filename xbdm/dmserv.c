@@ -788,7 +788,7 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 	{
 		// Try again until the network stack takes sockets. The 2012 build waited 5 seconds
 		// first, which kept the console hidden for that long after every boot.
-		Sleep(500);
+		DmpServerPause(500);
 		sockServ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	} while(sockServ == INVALID_SOCKET);
 
@@ -796,12 +796,12 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 	if(setsockopt(sockServ, SOL_SOCKET, SO_DECRYPTSOCK, (char*)&bReuse, sizeof(bReuse)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed(); // was DebugBreak, which stopped the whole console at boot
 	}
 	if(setsockopt(sockServ, SOL_SOCKET, SO_REUSEADDR, (char*)&bReuse, sizeof(bReuse)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 	}
 
 	sin.sin_family = AF_INET;
@@ -811,7 +811,7 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 		|| listen(sockServ, 8))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 		goto abortsocket;
 	}
 
@@ -819,22 +819,22 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 	if(setsockopt(sockName, SOL_SOCKET, SO_DECRYPTSOCK, (char*)&bReuse, sizeof(bReuse)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 	}
 	if(setsockopt(sockName, SOL_SOCKET, SO_REUSEADDR, (char*)&bReuse, sizeof(bReuse)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 	}
 	if(setsockopt(sockName, SOL_SOCKET, SO_BROADCAST, (char*)&bReuse, sizeof(bReuse)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 	}
 	if(bind(sockName, (SOCKADDR*)&sin, sizeof(sin)))
 	{
 		DbgPrint("[xbdm] failed %i\n", WSAGetLastError());
-		DebugBreak();
+		DmpNetFailed();
 	}
 
 	DbgPrint("[xbdm] server started\n");
@@ -877,8 +877,9 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 			}
 		}
 
-		// Yield to others (its the right thing to do)
-		Sleep(0);
+		// Sleep(0) kept hardware thread 2 about 90% busy. A call with one operand, like that
+		// one was: the code keeps its size, and with it the addresses of the 2012 build.
+		DmpServerPause(10);
 
 		ProcessQueuedNotifications();
 
@@ -933,9 +934,9 @@ ULONG __stdcall ServerThread(LPVOID lpParam)
 	}
 
 abortsocket:
-	closesocket(sockServ);
-
-	DebugBreak();
+	// Without the port there is no debugger, but the console goes on. Written as one line, this
+	// takes as much code as the DebugBreak that was here.
+	ExTerminateThread(closesocket(sockServ));
 	return 0;
 }
 
@@ -2056,8 +2057,9 @@ DMHRAPI HrScreenshot(LPCSTR szCommand, LPSTR szResponse,
 
 	pdmcd->hr = DwChangeExecState(DMN_EXEC_STOP, TRUE, FALSE, FALSE);
 
-	dwStart = *KeTimeStampBundle;
-	while((*lpgpu & 0x80000000) && (*KeTimeStampBundle - dwStart < 5000))
+	// [4] is the millisecond counter. [0] only moves every 7 minutes, so this never timed out.
+	dwStart = KeTimeStampBundle[4];
+	while((*lpgpu & 0x80000000) && (KeTimeStampBundle[4] - dwStart < 5000))
 		Sleep(100);
 
 	if(*lpgpu & 0x80000000)

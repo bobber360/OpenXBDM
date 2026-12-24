@@ -130,6 +130,11 @@ DMHRAPI DmWalkLoadedModulesEx(PDM_WALK_MODULES *ppdwm, PDMN_MODLOAD_EX pdml)
 			pldte = CONTAINING_RECORD(plemod, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
 			plemod = plemod->Flink;
 
+			// A module that is just being loaded or unloaded can be in the list without its
+			// memory. Touching that would stop the console.
+			if(!MmIsAddressValid(pldte->ImageBase) || !(pinh = RtlImageNtHeader(pldte->ImageBase)))
+				continue;
+
 			pdwm = (PDM_WALK_MODULES)DmAllocatePoolWithTag(sizeof(DM_WALK_MODULES), 'dmwm');
 
 			if(!pdwm)
@@ -137,8 +142,6 @@ DMHRAPI DmWalkLoadedModulesEx(PDM_WALK_MODULES *ppdwm, PDMN_MODLOAD_EX pdml)
 				hr = E_OUTOFMEMORY;
 				break;
 			}
-
-			pinh = RtlImageNtHeader(pldte->ImageBase);
 
 			ZeroMemory(pdwm, sizeof(DM_WALK_MODULES));
 
