@@ -6,6 +6,8 @@ A replacement for `xbdm.xex`. Xbox 360 Neighborhood works with it.
 
 ![Console info](images/console-info.png)
 
+![FPS log](images/extras.png)
+
 | Threads | Modules |
 |---|---|
 | ![Threads](images/threads.png) | ![Modules](images/modules.png) |
@@ -15,7 +17,7 @@ A replacement for `xbdm.xex`. Xbox 360 Neighborhood works with it.
 
 ## Install
 
-Download the zip from [Releases](../../releases).
+Download `xbdm.xex` and `OpenXBDM-Monitor.exe` from [Releases](../../releases).
 
 1. Copy `xbdm.xex` to a USB stick first, not to the hard disk. If anything goes wrong, pull the stick out and the console boots without it.
 2. In DashLaunch's `launch.ini`, point the plugin line to it, for example `plugin1 = Usb:\xbdm.xex`. If an `xbdm.xex` is already loaded, change that line, don't add a second one.
@@ -34,6 +36,7 @@ Tested on a Corona Slim with RGH, dashboard 17559 and Aurora.
 - **Graph:** CPU and GPU in about the last 5 minutes
 - **Threads, Modules:** with their CPU load; click a header to sort. 100% is one hardware thread. What a plugin does in a hook, on the game's thread, counts as the game's.
 - **Screenshot:** save as PNG or copy
+- **Extras:** FPS log with the average, 1% low and maximum (the best second) of every 20 seconds, with the load of the GPU and the busiest CPU thread to see what holds the game back, a graph, and your own note for the lines to compare settings; copy or save as CSV
 - **Back to dashboard** (the Default of `launch.ini`) and **Cold restart**
 - English and Hungarian
 
@@ -55,6 +58,8 @@ New commands, for your own tools (text over TCP port 730):
 |---|---|
 | `perfinfo` | load of the six hardware threads and the GPU in percent, memory in KB, temperatures in tenths of a degree, picture size |
 | `perfthreads` | `id samples` lines: the threads that ran since the last request; id 0 is the number of all samples |
+| `frames` | how long the frames since the last request were on the screen, in ms, as hex numbers |
+| `titleinfo` | title ID, and the address and size of the game's own data (XDBF: name, achievements) |
 | `dashboard` | leaves the game for the Default of `launch.ini` |
 
 ## Build

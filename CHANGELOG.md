@@ -2,6 +2,13 @@
 
 Changes of this fork, compared to [rovyn-win/OpenXBDM](https://github.com/rovyn-win/OpenXBDM) of 20 December 2026.
 
+## v1.0.1 - 2026-12-25
+
+- FPS log on the new Extras page: average, 1% low and maximum every 20 seconds, with the load of the GPU and the busiest CPU thread, for any game, with a graph, your own note for the lines, copy and save as CSV. New command for this: `frames`. Nothing in the game is hooked.
+- The monitor shows the game's own name, also for games that aren't extracted (it showed `Package_...`). New command for this: `titleinfo`.
+- The monitor shows its version number.
+- The picture size is the drawn size, not the one rounded up to 32 pixels, and screenshots no longer have a strip of garbage on the right in such cases.
+
 ## v1.0 - 2026-12-24
 
 **Plugin (`xbdm.xex`)**

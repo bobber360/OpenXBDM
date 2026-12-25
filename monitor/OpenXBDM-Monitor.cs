@@ -16,6 +16,8 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+
 // One connection to XBDM: text commands over TCP port 730
 class Xbdm : IDisposable
 {
@@ -188,6 +190,7 @@ static class L
 class Shot
 {
     public int Width, Height;
+    public int Shown;                                // the drawn width if the console tells it, or 0
     public bool TenBit;
     public byte[] Raw;
 
@@ -244,6 +247,7 @@ class Shot
     // memory that was never drawn: almost only pure black and white. Returns the drawn width.
     int DrawnWidth(int[] rgb)
     {
+        if (Shown > 0) return Shown;
         int pad = 0;
         for (; pad < 32 && pad < Width; pad++)
         {
@@ -385,6 +389,71 @@ class Data
     }
 }
 
+// Average, 1% low and maximum of about 20 seconds of frames
+class FpsLog
+{
+    public const int WindowMs = 20000;
+    public double Average, Low, Max;                 // of the last full window
+    public double Now;                               // of the last Add, 0 if it had no frames
+    readonly List<int> ms = new List<int>();
+    readonly long[] load = new long[7];              // the six hardware threads, then the GPU
+    int sum, loads;
+
+    public void Clear() { ms.Clear(); sum = 0; Now = 0; ClearLoad(); }
+
+    void ClearLoad() { Array.Clear(load, 0, 7); loads = 0; }
+
+    public void AddLoad(string perfinfo)
+    {
+        if (Xbdm.Number(perfinfo, "gpu") < 0) return;          // nothing measured yet
+        for (int i = 0; i < 7; i++) load[i] += Math.Max(Xbdm.Number(perfinfo, i < 6 ? "hw" + i : "gpu"), 0);
+        loads++;
+    }
+
+    // Averages since the last call: the GPU and the busiest thread, to see what held the fps back
+    public string[] TakeLoad()
+    {
+        int busy = 0;
+        for (int i = 1; i < 6; i++) if (load[i] > load[busy]) busy = i;
+        string[] s = loads == 0 ? new string[] { "-", "-" } :
+            new string[] { load[6] / loads + "%", L.T("Szál ", "Thread ") + busy + ": " + load[busy] / loads + "%" };
+        ClearLoad();
+        return s;
+    }
+
+    // The answer of "frames". Returns TRUE when a window is full.
+    public bool Add(string hex)
+    {
+        int count = 0, time = 0, v;
+        foreach (string s in hex.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!int.TryParse(s, NumberStyles.HexNumber, null, out v) || v <= 0) continue;
+            ms.Add(v);
+            count++;
+            time += v;
+        }
+        sum += time;
+        Now = count > 0 ? count * 1000.0 / time : 0;
+        if (sum < WindowMs) return false;
+
+        Average = ms.Count * 1000.0 / sum;
+        Max = 0;                                     // the best second: one frame alone would only show the timer's rounding
+        for (int first = 0, last = 0, t = 0; last < ms.Count; last++)
+        {
+            t += ms[last];
+            while (t - ms[first] >= 1000) t -= ms[first++];
+            if (t >= 1000) Max = Math.Max(Max, (last - first + 1) * 1000.0 / t);
+        }
+        ms.Sort();
+        int slow = Math.Max(ms.Count / 100, 1), slowTime = 0;      // the slowest 1% of the frames
+        for (int i = ms.Count - slow; i < ms.Count; i++) slowTime += ms[i];
+        Low = slow * 1000.0 / slowTime;
+        ms.Clear();
+        sum = 0;
+        return true;
+    }
+}
+
 class View : Control
 {
     protected readonly Data data;
@@ -515,6 +584,46 @@ class GraphView : View
     }
 }
 
+class FpsGraph : View
+{
+    readonly List<double> fps = new List<double>();  // one a second
+
+    public FpsGraph(Data d) : base(d) { }
+
+    public void Add(double v)
+    {
+        fps.Add(v);
+        if (fps.Count > Data.Points) fps.RemoveAt(0);
+        Invalidate();
+    }
+
+    public void Clear() { fps.Clear(); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Look.Round(g, Look.Card, new RectangleF(0, 0, Width, Height - 12), 8);
+        double top = 0;
+        foreach (double v in fps) top = Math.Max(top, v);
+        int scale = top <= 32 ? 30 : top <= 63 ? 60 : 120;          // a little above 30 or 60 is only rounding
+        RectangleF r = new RectangleF(44, 14, Width - 60, Height - 44);
+        using (Pen grid = new Pen(Look.Track))
+            for (int i = 0; i <= 2; i++)
+            {
+                float y = r.Y + r.Height * i / 2;
+                g.DrawLine(grid, r.X, y, r.Right, y);
+                Write(g, (scale - scale * i / 2).ToString(), Small, Look.Dim, new RectangleF(0, y - 10, 38, 20), StringAlignment.Far);
+            }
+        if (fps.Count < 2) return;
+        PointF[] p = new PointF[fps.Count];
+        for (int i = 0; i < p.Length; i++)
+            p[i] = new PointF(r.Right - (p.Length - 1 - i) * r.Width / (Data.Points - 1),
+                r.Bottom - r.Height * (float)Math.Min(fps[i] / scale, 1));
+        using (Pen pen = new Pen(Look.Green, 2)) g.DrawLines(pen, p);
+    }
+}
+
 class DarkList : ListView, System.Collections.IComparer
 {
     int sortColumn = -1;
@@ -641,6 +750,17 @@ class MainForm : Form
     readonly DarkList threads = new DarkList(L.T("Azonosító:78", "ID:78"), "CPU %:80", L.T("Név:145", "Name:145"),
         L.T("Modul:125", "Module:125"), L.T("Hardverszál:82", "HW thread:82"), L.T("Prioritás:68", "Priority:68"), L.T("Áll:60", "Suspended:78"), L.T("Kezdőcím:80", "Start address:80"));
     readonly DarkList modules = new DarkList(L.T("Név:260", "Name:260"), "CPU %:90", L.T("Cím:130", "Address:130"), L.T("Méret (KB):110", "Size (KB):110"));
+    readonly DarkList fpsList = new DarkList(L.T("Idő:68", "Time:68"), "Program:150", L.T("Átlag:60", "Average:64"), "1% low:62", "Max:60",
+        "GPU:55", L.T("Legterheltebb szál:130", "Busiest thread:120"), L.T("Megjegyzés:100", "Note:100"));
+    readonly Button logFps = Look.Button("", 150), saveFps = Look.Button(L.T("Mentés...", "Save..."), 100),
+        copyFps = Look.Button(L.T("Másolás", "Copy"), 100), clearFps = Look.Button(L.T("Törlés", "Clear"), 100);
+    readonly Label fpsNote = new Label();
+    readonly TextBox remark = new TextBox();
+    readonly FpsGraph fpsGraph;
+    volatile string remarkText = "";                // what the worker thread sees of it
+    string lastRemark = "";                          // only for the worker thread
+    readonly FpsLog fpsLog = new FpsLog();           // only for the worker thread
+    volatile bool logging;
     readonly Queue<Action<Xbdm>> jobs = new Queue<Action<Xbdm>>();
     Shot shot;
     Thread worker;
@@ -648,7 +768,7 @@ class MainForm : Form
     volatile int changedAt;                          // when another program started
     volatile bool readLater;
     List<Module> ranges;                             // only for the worker thread, like the next two
-    string titleFile = "";
+    string titleFile = "", titleName;                // titleName: NULL until it was asked
     readonly Dictionary<string, string> owners = new Dictionary<string, string>();   // thread -> module
     volatile int page;
     int lastRead;
@@ -657,6 +777,7 @@ class MainForm : Form
     public MainForm(Data d)
     {
         data = d;
+        fpsGraph = new FpsGraph(d);
         Text = "OpenXBDM Monitor";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);   // the one build.bat puts in
         Font = new Font("Segoe UI", 9);
@@ -690,12 +811,18 @@ class MainForm : Form
         logo.ForeColor = Look.Green;
         logo.SetBounds(12, 16, 180, 28);
         side.Controls.Add(logo);
+        Label version = new Label();
+        version.Text = "v" + Application.ProductVersion;
+        version.ForeColor = Look.Dim;
+        version.SetBounds(13, 42, 180, 16);
+        side.Controls.Add(version);
 
         AddPage(L.T("Konzol infó", "Console info"), new InfoView(data));
         AddPage(L.T("Grafikon", "Graph"), new GraphView(data));
         AddPage(L.T("Szálak", "Threads"), threads);
         AddPage(L.T("Modulok", "Modules"), modules);
         AddPage(L.T("Képernyőkép", "Screenshot"), ShotPage());
+        AddPage(L.T("Extrák", "Extras"), ExtrasPage());
 
         refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         refresh.Location = new Point(content.Width - 130, 14);
@@ -770,6 +897,109 @@ class MainForm : Form
         side.Controls.Add(b);
     }
 
+    Control ExtrasPage()
+    {
+        Panel p = new Panel(), bar = new Panel();
+        bar.Dock = DockStyle.Top;
+        bar.Height = 78;
+        saveFps.Location = new Point(158, 0);
+        copyFps.Location = new Point(266, 0);
+        clearFps.Location = new Point(374, 0);
+        fpsNote.SetBounds(484, 8, 250, 20);
+        fpsNote.ForeColor = Look.Dim;
+        Label remarkLabel = new Label();
+        remarkLabel.Text = L.T("Megjegyzés a sorokhoz:", "Note for the lines:");
+        remarkLabel.ForeColor = Look.Dim;
+        remarkLabel.SetBounds(0, 43, 150, 20);
+        remark.SetBounds(158, 40, 316, 24);
+        remark.MaxLength = 80;
+        remark.BorderStyle = BorderStyle.FixedSingle;
+        remark.BackColor = Look.Card;
+        remark.ForeColor = Look.Text;
+        remark.TextChanged += delegate { remarkText = remark.Text.Trim(); };
+        remark.Enter += delegate { AcceptButton = null; };         // Enter would disconnect
+        remark.Leave += delegate { AcceptButton = connect; };
+        bar.Controls.AddRange(new Control[] { logFps, saveFps, copyFps, clearFps, fpsNote, remarkLabel, remark });
+        fpsGraph.Dock = DockStyle.Top;
+        fpsGraph.Height = 172;
+        fpsList.HeaderStyle = ColumnHeaderStyle.Nonclickable;      // stays in order of time
+        p.Controls.Add(fpsList);
+        p.Controls.Add(fpsGraph);
+        p.Controls.Add(bar);
+        Logging(false);
+
+        logFps.Click += delegate { Logging(!logging); };
+        clearFps.Click += delegate { fpsList.Items.Clear(); fpsGraph.Clear(); };
+        copyFps.Click += delegate
+        {
+            try { Clipboard.SetText(FpsText("\t")); fpsNote.Text = L.T("Vágólapra másolva.", "Copied."); }
+            catch (ExternalException) { fpsNote.Text = L.T("A vágólap foglalt, próbáld újra.", "The clipboard is busy, try again."); }
+        };
+        saveFps.Click += delegate
+        {
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Filter = "CSV|*.csv";
+                d.FileName = "fps_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                try { File.WriteAllText(d.FileName, FpsText(";"), Encoding.UTF8); fpsNote.Text = L.T("Elmentve.", "Saved."); }
+                catch (Exception e) { MessageBox.Show(this, L.T("Nem sikerült menteni: ", "Could not save: ") + e.Message, Text); }
+            }
+        };
+        return p;
+    }
+
+    void Logging(bool on)
+    {
+        logging = on;
+        logFps.Text = on ? L.T("FPS napló leállítása", "Stop FPS log") : L.T("FPS napló indítása", "Start FPS log");
+        logFps.ForeColor = on ? Look.Red : Look.Green;
+        fpsNote.Text = on ? L.T("Mérés...", "Measuring...") : L.T("20 másodpercenként ír egy sort.", "Writes a line every 20 seconds.");
+    }
+
+    string FpsText(string separator)
+    {
+        List<string> cells = new List<string>();
+        foreach (ColumnHeader c in fpsList.Columns) cells.Add(c.Text);
+        StringBuilder text = new StringBuilder(string.Join(separator, cells.ToArray()) + "\r\n");
+        foreach (ListViewItem item in fpsList.Items)
+        {
+            cells.Clear();
+            foreach (ListViewItem.ListViewSubItem c in item.SubItems)
+                cells.Add(c.Text.Contains(separator) || c.Text.Contains("\"") ? "\"" + c.Text.Replace("\"", "\"\"") + "\"" : c.Text);
+            text.Append(string.Join(separator, cells.ToArray()) + "\r\n");
+        }
+        return text.ToString();
+    }
+
+    // Called about once a second while the log is on, whatever page is open
+    void LogFrames(Xbdm x, string name, string perfinfo)
+    {
+        List<string> frames = x.Send("frames");
+        string note = remarkText;
+        if (note != lastRemark) fpsLog.Clear();      // a line must not mix two settings
+        lastRemark = note;
+        if (frames == null)
+        {
+            Ui(delegate { Logging(false); fpsNote.Text = L.T("Ehhez az új xbdm.xex kell.", "This needs the new xbdm.xex."); });
+            return;
+        }
+        if (perfinfo != null) fpsLog.AddLoad(perfinfo);
+        bool full = fpsLog.Add(frames[0]);
+        string[] load = full ? fpsLog.TakeLoad() : null;
+        string now = fpsLog.Now == 0 ? L.T("nincs új képkocka", "no new frames") : fpsLog.Now.ToString("0") + " FPS";
+        string[] line = !full ? null : new string[] { DateTime.Now.ToString("HH:mm:ss"), name,
+            fpsLog.Average.ToString("0.0"), fpsLog.Low.ToString("0.0"), fpsLog.Max.ToString("0.0"), load[0], load[1], note };
+        double fps = fpsLog.Now;
+        Ui(delegate
+        {
+            if (!logging) return;
+            fpsNote.Text = L.T("Mérés: ", "Measuring: ") + now;
+            fpsGraph.Add(fps);
+            if (line != null) fpsList.Items.Add(new ListViewItem(line)).EnsureVisible();
+        });
+    }
+
     Control ShotPage()
     {
         Panel p = new Panel(), bar = new Panel();
@@ -796,7 +1026,10 @@ class MainForm : Form
             shotNote.Text = L.T("Készül...", "Working...");
             Do(delegate(Xbdm x)
             {
+                List<string> perf = x.Send("perfinfo");
                 Shot s = x.Screenshot();
+                int shown = perf == null ? 0 : (int)Xbdm.Number(perf[0], "width");
+                if (s != null && shown > s.Width - 32 && shown < s.Width) s.Shown = shown;
                 Ui(delegate { shot = s; ShowShot(); });
             });
         };
@@ -980,21 +1213,26 @@ class MainForm : Form
     void Session(Xbdm x)
     {
         string last = null;
+        fpsLog.Clear();
         while (!stop)
         {
             List<string> perf = x.Send("perfinfo");
             List<string> info = x.Send("xbeinfo running");
             string title = (info == null ? null : Xbdm.Text(string.Join(" ", info.ToArray()), "name")) ?? "-";
             bool changed = last != null && title != last;
-            if (title != last) { ranges = null; owners.Clear(); changedAt = Environment.TickCount; }
+            if (title != last) { ranges = null; owners.Clear(); changedAt = Environment.TickCount; titleName = null; }
             last = title;
             titleFile = title.Substring(title.LastIndexOf('\\') + 1);
             Dictionary<string, int> load = !Settled() ? null : page == 2 ? ThreadLoad(x) : page == 3 ? ModuleLoad(x) : null;
             bool ofThreads = page == 2;
+            if (titleName == null && Settled()) titleName = TitleName(x);
+            string name = string.IsNullOrEmpty(titleName) ? ProgramName(title) : titleName;
+            if (changed || !logging) fpsLog.Clear();
+            if (logging) LogFrames(x, name, perf == null ? null : perf[0]);
             Ui(delegate
             {
                 data.Title = title;
-                program.Text = ProgramName(title);
+                program.Text = name;
                 data.HasPerf = perf != null;
                 if (perf != null) data.Set(perf[0]);
                 bool complete = load == null || (ofThreads ? threads : modules).SetCpu(load);
@@ -1016,6 +1254,52 @@ class MainForm : Form
             }
         }
         x.Send("bye");
+    }
+
+    static byte[] Memory(Xbdm x, long address, long length)
+    {
+        List<string> hex = x.Send("getmem addr=0x" + address.ToString("x") + " length=0x" + length.ToString("x"));
+        if (hex == null) return null;
+        string all = string.Concat(hex.ToArray());
+        if (all.Length < length * 2) return null;
+        byte[] b = new byte[length];
+        for (int i = 0; i < length; i++)
+            if (!byte.TryParse(all.Substring(i * 2, 2), NumberStyles.HexNumber, null, out b[i])) return null;   // "??"
+        return b;
+    }
+
+    static long Big(byte[] b, int at, int size)
+    {
+        long v = 0;
+        for (int i = 0; i < size; i++) v = v << 8 | b[at + i];
+        return v;
+    }
+
+    // The name that the game itself carries, the same one as in the Guide. "" if it has none.
+    static string TitleName(Xbdm x)
+    {
+        List<string> info = x.Send("titleinfo");
+        if (info == null) return "";
+        long data = Xbdm.Number(info[0], "data"), size = Xbdm.Number(info[0], "size");
+        if (data <= 0 || size < 24) return "";
+        byte[] h = Memory(x, data, 24);                      // XDBF: magic, version, table size, used, free size, used
+        if (h == null || Big(h, 0, 4) != 0x58444246) return "";
+        long table = Big(h, 8, 4), used = Big(h, 12, 4), start = 24 + table * 18 + Big(h, 16, 4) * 8;
+        if (used < 1 || used > 4096 || used > table || start > size) return "";
+        byte[] e = Memory(x, data + 24, used * 18);          // section, id, offset, size
+        if (e == null) return "";
+        int best = -1;
+        for (int i = 0; i < used * 18; i += 18)
+            if (Big(e, i, 2) == 3 && (best < 0 || Big(e, i + 2, 8) == 1)) best = i;      // texts, English if there is
+        if (best < 0) return "";
+        long at = start + Big(e, best + 10, 4), length = Big(e, best + 14, 4);
+        if (length < 14 || length > 1 << 18 || at + length > size) return "";
+        byte[] t = Memory(x, data + at, length);             // XSTR: magic, version, size, count, then id, length, UTF-8
+        if (t == null || Big(t, 0, 4) != 0x58535452) return "";
+        for (int i = 14; i + 4 <= length; i += 4 + (int)Big(t, i + 2, 2))
+            if (Big(t, i, 2) == 0x8000 && i + 4 + Big(t, i + 2, 2) <= length)
+                return Encoding.UTF8.GetString(t, i + 4, (int)Big(t, i + 2, 2)).Trim('\0', ' ');
+        return "";
     }
 
     // "...\\games\\grand theft auto iv\\default.xex" -> "Grand Theft Auto IV", "...\\Aurora.xex" -> "Aurora"

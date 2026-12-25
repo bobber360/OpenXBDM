@@ -56,10 +56,14 @@ DMHRAPI HrPerfInfo(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CM
 
 DMHRAPI HrPerfThreads(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc);
 DMHRAPI HrDashboard(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc);
+DMHRAPI HrTitleInfo(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc);
+DMHRAPI HrFrames(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc);
 
 // Built in, but listed here: rgbcmd can't grow without moving addresses. Being static,
 // they need no code at boot.
-static DMPLUGIN dmpDashboard = { NULL, HrDashboard, "dashboard" };
+static DMPLUGIN dmpFrames = { NULL, HrFrames, "frames" };
+static DMPLUGIN dmpTitleInfo = { &dmpFrames, HrTitleInfo, "titleinfo" };
+static DMPLUGIN dmpDashboard = { &dmpTitleInfo, HrDashboard, "dashboard" };
 static DMPLUGIN dmpPerfThreads = { &dmpDashboard, HrPerfThreads, "perfthreads" };
 static DMPLUGIN dmpPerfInfo = { &dmpPerfThreads, HrPerfInfo, "perfinfo" };
 
@@ -700,7 +704,8 @@ DMHRAPI HrPerfInfo(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CM
 	PERF_MM_STATISTICS mms;
 	DISPLAY_INFORMATION display;
 	BYTE rgbMsg[16], rgbReply[16];
-	int nTotal = -1, nFree = -1, i;
+	int nTotal = -1, nFree = -1, nWidth, nHeight, i;
+	int *pnRect;
 	int rgnTemp[4] = { -1, -1, -1, -1 }; // CPU, GPU, eDRAM, board in tenths of a degree
 
 	if(!pdmcc)
@@ -734,11 +739,21 @@ DMHRAPI HrPerfInfo(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CM
 	// The size of the title's own picture, before it is scaled to the TV
 	ZeroMemory(&display, sizeof(display));
 	VdGetCurrentDisplayInformation(&display);
+	nWidth = display.FrontBufferWidth;
+	nHeight = display.FrontBufferHeight;
+
+	// The front buffer is rounded up to 32 pixels. The part that is really shown is the source
+	// rectangle of the scaler: x1, y1, x2, y2 at 08.
+	pnRect = (int*)((PBYTE)&display + 0x08);
+	if(pnRect[2] - pnRect[0] > nWidth - 32 && pnRect[2] - pnRect[0] < nWidth)
+		nWidth = pnRect[2] - pnRect[0];
+	if(pnRect[3] - pnRect[1] > nHeight - 32 && pnRect[3] - pnRect[1] < nHeight)
+		nHeight = pnRect[3] - pnRect[1];
 
 	RtlSnprintf(szResponse, cchResponse, szPerfFormat,
 		perf.nHw[0], perf.nHw[1], perf.nHw[2], perf.nHw[3], perf.nHw[4], perf.nHw[5], perf.nGpu, perf.cSamples,
 		nTotal, nFree, rgnTemp[0], rgnTemp[1], rgnTemp[2], rgnTemp[3],
-		display.FrontBufferWidth, display.FrontBufferHeight);
+		nWidth, nHeight);
 
 	return XBDM_NOERR;
 }
@@ -847,6 +862,120 @@ DMHRAPI HrDashboard(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_C
 	// A stopped title could not leave
 	DwChangeExecState(DMN_EXEC_START, TRUE, FALSE, FALSE);
 	pfnLaunchTitle(NULL, 0);
+
+	return XBDM_NOERR;
+}
+
+static char szTitleSection[] = "%08X";
+static char szTitleFormat[] = "titleid=0x%08x data=0x%08x size=0x%08x";
+
+// Where the running title keeps its own data: name, achievements, pictures (XDBF). Homebrew has none.
+// Only the address: the PC reads it with getmem, which copes with a title that ends meanwhile.
+DMHRAPI HrTitleInfo(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc)
+{
+	DWORD (*pfnGetTitleId)() = NULL;
+	NTSTATUS (*pfnGetSection)(HANDLE hModule, LPCSTR szName, PVOID *ppData, PDWORD pcbData) = NULL;
+	HANDLE *phTitle = NULL;
+	PVOID pData = NULL;
+	DWORD dwTitleId, cb = 0;
+	char sz[16];
+
+	if(!pdmcc || !PerfResolve(406, &pfnGetSection) || !PerfResolve(403, &phTitle)
+		|| FAILED(XexGetProcedureAddress(g_dmGlobals.hXam, 463, &pfnGetTitleId)) || !pfnGetTitleId)
+		return E_FAIL;
+
+	dwTitleId = pfnGetTitleId();
+	RtlSnprintf(sz, sizeof(sz), szTitleSection, dwTitleId);
+	if(!*phTitle || !NT_SUCCESS(pfnGetSection(*phTitle, sz, &pData, &cb)))
+		pData = NULL, cb = 0;
+
+	RtlSnprintf(szResponse, cchResponse, szTitleFormat, dwTitleId, pData, cb);
+	return XBDM_NOERR;
+}
+
+// frames: how long each frame was on the screen, in ms. Looks every millisecond whether the GPU
+// shows another front buffer, so nothing in the game is hooked. shortcut: a game that draws every
+// frame into the same buffer gives none, count its swaps if one turns up.
+#define FRAME_BUFFER_REG	0x7FC86110
+#define FRAME_SLOTS			256 // a power of 2
+#define FRAME_IDLE_MS		5000 // stop after this long without a request
+
+typedef struct _DMFRAMES
+{
+	ULONGLONG Timer[8];
+	ULONGLONG Dpc[4];
+	BOOL bPrepared;
+	volatile BOOL bRunning;
+	volatile DWORD dwAsked; // time of the last request
+	DWORD dwBuffer, dwShown; // the buffer on the screen, and since when. 0 if not known yet
+	volatile DWORD iWrite, iRead;
+	WORD rgMs[FRAME_SLOTS];
+} DMFRAMES;
+
+static __declspec(allocate(".zdata")) DMFRAMES frames = { { 0 } };
+static char szFramesFormat[] = "%x ";
+
+// Runs in the timer's DPC
+static VOID FrameSample(PVOID Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+	DWORD dwNow = KeTimeStampBundle[4], dwBuffer = *(volatile DWORD*)FRAME_BUFFER_REG;
+
+	if((int)(dwNow - frames.dwAsked) > FRAME_IDLE_MS)
+	{
+		perf.KeCancelTimer(frames.Timer);
+		frames.bRunning = FALSE;
+		return;
+	}
+
+	if(dwBuffer == frames.dwBuffer)
+		return;
+
+	if(frames.dwShown && frames.iWrite - frames.iRead < FRAME_SLOTS)
+	{
+		frames.rgMs[frames.iWrite % FRAME_SLOTS] = (WORD)min(dwNow - frames.dwShown, 0xFFFF);
+		__lwsync();
+		frames.iWrite++;
+	}
+	frames.dwBuffer = dwBuffer;
+	frames.dwShown = dwNow | !dwNow;
+}
+
+// The frames since the last request, as hex numbers. What doesn't fit comes with the next one.
+DMHRAPI HrFrames(LPCSTR szCommand, LPSTR szResponse, DWORD cchResponse, PDM_CMDCONT pdmcc)
+{
+	DWORD cch = 0, iEnd;
+
+	if(!pdmcc)
+		return E_FAIL;
+
+	if(!perf.bPrepared)
+		PerfPrepare();
+	if(!perf.bReady)
+		return E_FAIL;
+
+	if(!frames.bPrepared)
+	{
+		perf.KeInitializeDpc(frames.Dpc, FrameSample, NULL);
+		perf.KeInitializeTimerEx(frames.Timer, 0, 0);
+		frames.bPrepared = TRUE;
+	}
+
+	szResponse[0] = 0;
+	frames.dwAsked = KeTimeStampBundle[4];
+	if(!frames.bRunning)
+	{
+		frames.dwBuffer = *(volatile DWORD*)FRAME_BUFFER_REG; // its frame started before, so it isn't counted
+		frames.dwShown = 0;
+		frames.iRead = frames.iWrite;
+		frames.bRunning = TRUE;
+		perf.KeSetTimerEx(frames.Timer, -10000LL, 1, frames.Dpc);
+		return XBDM_NOERR;
+	}
+
+	iEnd = frames.iWrite;
+	__lwsync();
+	for(;frames.iRead != iEnd && cch + 16 < cchResponse;frames.iRead++)
+		cch += RtlSprintf(szResponse + cch, szFramesFormat, frames.rgMs[frames.iRead % FRAME_SLOTS]);
 
 	return XBDM_NOERR;
 }
