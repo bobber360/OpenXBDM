@@ -2,6 +2,21 @@
 
 Changes of this fork, compared to [rovyn-win/OpenXBDM](https://github.com/rovyn-win/OpenXBDM) of 20 December 2026.
 
+## v1.1 - 2026-12-27
+
+Only OpenXBDM Monitor changed. `xbdm.xex` is the same as in v1.0.1, there is no need to replace it.
+
+- **Phone page:** the Monitor in your phone's browser, with load, threads, temperatures, graph, modules, FPS log, patches, screenshots, back to dashboard and cold restart. Off by default, protected with a PIN, only for your home network. It comes from the PC, the console has nothing more to run.
+- **Patches page**, if XPatch360 is on the console: turns patches on and off for your installed games, with descriptions and a warning for the ones that conflict. Every file is copied to the PC before it is changed, and checked after.
+- **Settings of XPatch360:** notifications, log, log size, early patching, debug mode, code dump of the next game.
+- The graph is on the Console info page now: click its title to change between the gauges and the graph. The lines can be turned on and off, and memory is a new one.
+- If the connection is lost, the program says so in plain words instead of a long Windows error.
+
+Known limits:
+- Tested on one console, one PC and an iPhone 17. Not tried on a real Android phone.
+- The list of installed games needs Aurora's FTP server with its usual login, and Windows 10 or later. Without them it can be older, or have deleted games in it.
+- The game stops for 1-3 seconds when you take a screenshot.
+
 ## v1.0.1 - 2026-12-25
 
 - FPS log on the new Extras page: average, 1% low and maximum every 20 seconds, with the load of the GPU and the busiest CPU thread, for any game, with a graph, your own note for the lines, copy and save as CSV. New command for this: `frames`. Nothing in the game is hooked.

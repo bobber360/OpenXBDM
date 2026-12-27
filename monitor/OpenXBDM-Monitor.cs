@@ -16,16 +16,18 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1")]
 
 // One connection to XBDM: text commands over TCP port 730
 class Xbdm : IDisposable
 {
     readonly TcpClient tcp = new TcpClient();
     readonly Stream stream, reader;
+    public readonly string Host;
 
     public Xbdm(string host)
     {
+        Host = host;
         IAsyncResult r = tcp.BeginConnect(host, 730, null, null);
         if (!r.AsyncWaitHandle.WaitOne(3000)) { tcp.Close(); throw new IOException(L.T("a konzol nem válaszol", "the console doesn't answer")); }
         tcp.EndConnect(r);
@@ -93,6 +95,38 @@ class Xbdm : IDisposable
         finally { tcp.ReceiveTimeout = 5000; }
     }
 
+    byte[] Bytes(int size)
+    {
+        byte[] b = new byte[size];
+        for (int at = 0; at < size; )
+        {
+            int n = reader.Read(b, at, size - at);
+            if (n <= 0) throw new IOException(L.T("megszakadt a kapcsolat", "the connection was lost"));
+            at += n;
+        }
+        return b;
+    }
+
+    // NULL if the console can't read it
+    public byte[] ReadFile(string path)
+    {
+        byte[] b = Encoding.ASCII.GetBytes("getfile name=\"" + path + "\"\r\n");
+        stream.Write(b, 0, b.Length);
+        if (!Line().StartsWith("203")) return null;
+        int size = BitConverter.ToInt32(Bytes(4), 0);
+        if (size < 0 || size > 1 << 20) throw new IOException(L.T("túl nagy fájl", "the file is too large"));
+        return Bytes(size);
+    }
+
+    public bool WriteFile(string path, byte[] content)
+    {
+        byte[] b = Encoding.ASCII.GetBytes("sendfile name=\"" + path + "\" length=0x" + content.Length.ToString("x") + "\r\n");
+        stream.Write(b, 0, b.Length);
+        if (!Line().StartsWith("204")) return false;
+        stream.Write(content, 0, content.Length);
+        return Line().StartsWith("200");
+    }
+
     public void Dispose() { tcp.Close(); }
 
     public static string Text(string line, string key)
@@ -156,11 +190,13 @@ class Xbdm : IDisposable
     }
 }
 
-// Language and settings, kept in %APPDATA%\OpenXBDM-Monitor.txt: language, address
+// Language and settings, kept in %APPDATA%\OpenXBDM-Monitor.txt: language, address, phone page on, its PIN, lines of the graph
 static class L
 {
     public static bool Hungarian = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "hu";
-    public static string Address = "";
+    public static string Address = "", Pin = "";
+    public static bool Phone;
+    public static int Lines = 3;                     // of the graph: 1 CPU, 2 GPU, 4 memory
     static readonly string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenXBDM-Monitor.txt");
 
     public static string T(string hungarian, string english) { return Hungarian ? hungarian : english; }
@@ -173,6 +209,10 @@ static class L
             if (s.Length < 2) return;
             Hungarian = s[0] == "hu";
             Address = s[1];
+            if (s.Length < 4) return;
+            Phone = s[2] == "phone";
+            Pin = s[3];
+            if (s.Length > 4) int.TryParse(s[4], out Lines);
         }
         catch (IOException) { }                    // first start
         catch (UnauthorizedAccessException) { }
@@ -180,7 +220,7 @@ static class L
 
     public static void Save()
     {
-        try { File.WriteAllLines(file, new string[] { Hungarian ? "hu" : "en", Address }); }
+        try { File.WriteAllLines(file, new string[] { Hungarian ? "hu" : "en", Address, Phone ? "phone" : "", Pin, Lines.ToString() }); }
         catch (IOException) { }                    // only a convenience
         catch (UnauthorizedAccessException) { }
     }
@@ -343,6 +383,24 @@ static class Look
     }
 }
 
+// A check box that looks like the switches of the phone page
+class Switch : CheckBox
+{
+    public Switch() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(Look.Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float y = (Height - 18) / 2f;
+        Look.Round(g, Checked ? Color.FromArgb(92, 154, 46) : Look.Track, new RectangleF(1, y, 34, 18), 9);
+        using (Brush b = new SolidBrush(Color.White)) g.FillEllipse(b, Checked ? 19 : 3, y + 2, 14, 14);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(42, 0, Width - 42, Height), Look.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, Look.Text, Look.Back);
+    }
+}
+
 // The last answer of the console, and the history for the graph
 class Data
 {
@@ -353,7 +411,9 @@ class Data
     public int[] Hw = { -1, -1, -1, -1, -1, -1 };
     public long TotalKb = -1, FreeKb = -1, Width = -1, Height = -1;
     public long[] Temps = { -1, -1, -1, -1 };
-    public readonly List<int> CpuHistory = new List<int>(), GpuHistory = new List<int>();
+    public readonly List<int> CpuHistory = new List<int>(), GpuHistory = new List<int>(), MemoryHistory = new List<int>();
+
+    public int Memory { get { return TotalKb > 0 && FreeKb >= 0 ? (int)((TotalKb - FreeKb) * 100 / TotalKb) : -1; } }
 
     // Old numbers must not look like live ones
     public void Clear()
@@ -385,7 +445,8 @@ class Data
         if (Cpu < 0) return;
         CpuHistory.Add(Cpu);
         GpuHistory.Add(Math.Max(Gpu, 0));
-        if (CpuHistory.Count > Points) { CpuHistory.RemoveAt(0); GpuHistory.RemoveAt(0); }
+        MemoryHistory.Add(Math.Max(Memory, 0));
+        if (CpuHistory.Count > Points) { CpuHistory.RemoveAt(0); GpuHistory.RemoveAt(0); MemoryHistory.RemoveAt(0); }
     }
 }
 
@@ -454,6 +515,659 @@ class FpsLog
     }
 }
 
+// A patch file of XPatch360 on the console, named "545407F2 (TU8) Grand Theft Auto IV.toml"
+class PatchFile
+{
+    public string File, Id, Game = "", Tu = "TU0", Tags = "";        // without a TU in its name it is for the base game
+    public string Regions = "", GameRegions = "";    // of the discs: beside the game if all its files have the same ones
+    public bool Installed, Twin;                     // Twin: another file has the same label
+
+    public PatchFile(string file)
+    {
+        File = file;
+        Id = file.Substring(0, 8).ToUpperInvariant();
+        string rest = Regex.Replace(file.Substring(8, file.Length - 13), @"\.patch$", "");
+        foreach (Match m in Regex.Matches(rest, @"\(([^)]*)\)"))
+            if (Regex.IsMatch(m.Groups[1].Value, @"^(?i)tu\d{1,4}$")) Tu = m.Groups[1].Value.ToUpperInvariant();
+            else Tags += ", " + m.Groups[1].Value;
+        Game = CleanName(Regex.Replace(rest, @"\([^)]*\)?", "").Trim(' ', '-'));
+    }
+
+    // Some names end with the update too, which is shown beside the name
+    public static string CleanName(string s) { return Regex.Replace(s, @"(?i)[ ,-]*\(?\bTU ?\d+\)?\s*$", "").Trim(); }
+
+    static string Bracket(string regions) { return regions == "" ? "" : " [" + regions + "]"; }
+
+    public string Title { get { return Game + Bracket(GameRegions); } }
+
+    public string Label
+    {
+        get { return Tu + (Update == 0 ? L.T(" (alapjáték)", " (base game)") : "") + Tags + (GameRegions == "" ? Bracket(Regions) : "") + (Twin ? " - " + File : ""); }
+    }
+
+    int Update { get { return int.Parse(Tu.Substring(2)); } }
+
+    public static int Compare(PatchFile a, PatchFile b)
+    {
+        int c = string.Compare(a.Game, b.Game, StringComparison.CurrentCultureIgnoreCase);
+        if (c == 0) c = string.CompareOrdinal(a.Id, b.Id);
+        if (c == 0) c = a.Update.CompareTo(b.Update);
+        return c != 0 ? c : string.CompareOrdinal(a.File, b.File);
+    }
+}
+
+class Patch
+{
+    public string Name = "", Desc = "", Author = "", Clash = "";     // Clash: enabled patches that write the same place
+    public int Index;                                // in the file
+    public bool On, CanSwitch;
+    public readonly List<string> At = new List<string>();
+}
+
+// What XPatch360 keeps on the console in Hdd:\Patches. Only is_enabled lines of patch files and values
+// of its settings file are ever changed, the same as its menu in Aurora does.
+static class Patches
+{
+    const string Folder = "Hdd:\\Patches\\", Own = Folder + "XPatch360\\";
+    static readonly Encoding Latin = Encoding.GetEncoding(28591);    // keeps every byte as it is
+    static List<PatchFile> list;                     // of this connection, there can be hundreds of files
+    static int source;                               // of the installed games: 0 Aurora's library, 3 the same but saved earlier, 1 its cover folders, 2 XPatch360's cache
+    static readonly Dictionary<string, string[]> headers = new Dictionary<string, string[]>();   // file -> the game's full name, regions
+    public static string Aurora = "Hdd:\\Aurora\\";   // replaced by the real folder when Aurora runs
+
+    public static void Forget() { list = null; }
+
+    // Is XPatch360 on this console? It makes its settings file when it first starts.
+    public static bool Installed(Xbdm x)
+    {
+        List<string> dir = Names(x, Own);
+        return dir != null && dir.Exists(delegate(string s) { return s.Equals("XPatch360.ini", StringComparison.OrdinalIgnoreCase); });
+    }
+
+    static readonly string[] regionNames = { "Europe", "EU", "Japan", "JP", "Australia", "AU", "Spain", "ES", "Germany", "DE", "France", "FR", "Italy", "IT", "Korea", "KR", "Netherlands", "NL" };
+
+    // The full name of the game, and the regions of its discs from the comments of the media IDs, like
+    //   #media_id = "24367742" # Disc (USA, Europe): https://...
+    static string[] Header(Xbdm x, string file)
+    {
+        string[] h;
+        if (headers.TryGetValue(file, out h)) return h;
+        byte[] b = Read(x, file);
+        if (b == null) return new string[] { "", "" };
+        string text = Encoding.UTF8.GetString(b);
+        int end = text.IndexOf("[[patch]]", StringComparison.Ordinal);
+        if (end >= 0) text = text.Substring(0, end);
+        List<string> regions = new List<string>();
+        foreach (Match m in Regex.Matches(text, "(?m)^(?!\\s*title_id)[^\r\n]*?\"[0-9A-Fa-f]{8}\"[ \t]*,?[ \t]*#[^(\r\n]*\\(([^)\r\n]*)\\)"))
+            foreach (string part in m.Groups[1].Value.Split(','))
+            {
+                string region = part.Trim();
+                int known = Array.IndexOf(regionNames, region);
+                if (known >= 0 && known % 2 == 0) region = regionNames[known + 1];
+                if (region != "" && !regions.Contains(region)) regions.Add(region);
+            }
+        Match name = Regex.Match(text, "(?m)^\\s*title_name\\s*=\\s*\"([^\"\r\n]+)\"");
+        return headers[file] = new string[] { PatchFile.CleanName(name.Groups[1].Value), string.Join(", ", regions.ToArray()) };
+    }
+
+    // Only names of patch files: what comes from the phone can't reach any other file
+    static bool Valid(string name) { return Regex.IsMatch(name, "^[0-9A-Fa-f]{8}[^\\\\/:\"\\x00-\\x1F\\x7F-\\uFFFF]{0,60}\\.toml\\z"); }
+
+    // The names in a folder, NULL if there is no such folder
+    static List<string> Names(Xbdm x, string path)
+    {
+        List<string> dir = x.Send("dirlist name=\"" + path + "\"") ?? x.Send("dirlist name=\"" + path.TrimEnd('\\') + "\"");
+        return dir == null ? null : dir.ConvertAll(delegate(string s) { return Xbdm.Text(s, "name") ?? ""; });
+    }
+
+    // The title IDs that lines start with
+    static List<string> Ids(IEnumerable<string> lines)
+    {
+        List<string> ids = new List<string>();
+        foreach (string s in lines)
+            if (Regex.IsMatch(s, "^[0-9A-Fa-f]{8}[_ ]")) ids.Add(s.Substring(0, 8).ToUpperInvariant());
+        return ids;
+    }
+
+    // All patch files in order of the game's name. Id is the title that runs now.
+    public static List<PatchFile> List(Xbdm x, bool fresh, out string id, out int from)
+    {
+        List<string> title = x.Send("titleinfo");
+        id = (title == null ? 0 : Math.Max(Xbdm.Number(title[0], "titleid"), 0)).ToString("X8");
+        if (list == null || fresh || source == 1 || source == 2)     // without Aurora's library, look for it again
+        {
+            List<string> dir = Names(x, Folder);
+            if (dir == null) throw new PatchError(L.T("Nincs Hdd:\\Patches mappa a konzolon. Fent van az XPatch360?", "There is no Hdd:\\Patches folder on the console. Is XPatch360 installed?"));
+            List<PatchFile> files = dir.FindAll(Valid).ConvertAll(delegate(string f) { return new PatchFile(f); });
+            bool old;
+            List<string> games = Library.Read(x.Host, Aurora, out old);
+            source = games == null ? 1 : old ? 3 : 0;
+            if (games == null)                       // its folders <title ID>_<number>, deleted games can still have one
+            {
+                List<string> covers = Names(x, Aurora + "Data\\GameData\\");
+                if (covers != null) games = Ids(covers);
+            }
+            if (games == null)                       // the games that XPatch360 has seen running
+            {
+                source = 2;
+                byte[] cache = x.ReadFile(Own + "XPatch360.cache");
+                games = Ids(cache == null ? new string[0] : Latin.GetString(cache).Split('\n'));
+            }
+            if (fresh) headers.Clear();
+            Dictionary<string, List<PatchFile>> byId = new Dictionary<string, List<PatchFile>>();
+            foreach (PatchFile f in files)
+            {
+                if (!byId.ContainsKey(f.Id)) byId[f.Id] = new List<PatchFile>();
+                byId[f.Id].Add(f);
+                f.Installed = games.Contains(f.Id);
+            }
+            foreach (List<PatchFile> game in byId.Values)
+            {
+                string name = "", full = "";         // file names are cut to 42 characters, the full name is in the file
+                foreach (PatchFile f in game)
+                {
+                    if (f.Game != "" && (name == "" || f.Game.Length < name.Length)) name = f.Game;
+                    if (!f.Installed) continue;      // there can be hundreds, so only these are read
+                    string[] h = Header(x, f.File);
+                    if (full == "") full = h[0];
+                    f.Regions = h[1];
+                }
+                bool same = game.TrueForAll(delegate(PatchFile f) { return f.Regions == game[0].Regions; });
+                foreach (PatchFile f in game)
+                {
+                    f.Game = full != "" ? full : name != "" ? name : f.Id;
+                    if (same) f.GameRegions = f.Regions;
+                }
+                List<string> labels = game.ConvertAll(delegate(PatchFile f) { return f.Label; });
+                for (int i = 0; i < game.Count; i++) game[i].Twin = labels.IndexOf(labels[i]) != labels.LastIndexOf(labels[i]);
+            }
+            files.Sort(PatchFile.Compare);
+            list = files;
+        }
+        from = source;
+        return list;
+    }
+
+    public static byte[] ListJson(Xbdm x, bool fresh)
+    {
+        string id;
+        int from;
+        List<string> files = List(x, fresh, out id, out from).ConvertAll(delegate(PatchFile f)
+        {
+            return "[" + Phone.Quote(f.Id) + "," + Phone.Quote(f.Title) + "," + Phone.Quote(f.File) + "," + Phone.Quote(f.Label) + "," + (f.Installed ? "true" : "false") + "]";
+        });
+        return Encoding.UTF8.GetBytes("{\"files\":[" + string.Join(",", files.ToArray()) + "],\"source\":" + from + ",\"running\":\"" + id + "\"}");
+    }
+
+    static byte[] Read(Xbdm x, string name)
+    {
+        byte[] b = Valid(name) ? x.ReadFile(Folder + name) : null;
+        // XBDM sends zeros for what it could not read
+        return b == null || Array.IndexOf(b, (byte)0) >= 0 ? null : b;
+    }
+
+    // The patches of a file, the ones made for the console first
+    public static List<Patch> Open(Xbdm x, string name)
+    {
+        byte[] b = Read(x, name);
+        if (b == null) throw new PatchError(L.T("Nem sikerült elolvasni a fájlt.", "Could not read the file."));
+        return Parse(Encoding.UTF8.GetString(b));
+    }
+
+    static string Unquote(string v)
+    {
+        Match m = Regex.Match(v, "^\"((?:[^\"\\\\]|\\\\.)*)\"|^'([^']*)'");
+        if (!m.Success) return v;
+        return !m.Groups[1].Success ? m.Groups[2].Value : Regex.Replace(m.Groups[1].Value, @"\\(.)", delegate(Match c)
+        {
+            return c.Groups[1].Value == "n" ? "\n" : c.Groups[1].Value == "t" ? " " : c.Groups[1].Value;
+        });
+    }
+
+    public static List<Patch> Parse(string toml)
+    {
+        List<Patch> patches = new List<Patch>(), console = new List<Patch>();
+        Patch p = null;
+        bool inside = false;                         // in the patch itself, not in its [[patch.be32]] parts
+        foreach (string line in toml.Split('\n'))
+        {
+            string t = line.Trim();
+            Match m = Regex.Match(t, @"^(\w+)\s*=\s*(.*)$");
+            if (t.StartsWith("[[patch]]", StringComparison.Ordinal))
+            {
+                p = new Patch();
+                p.Index = patches.Count;
+                p.Name = "Patch " + (p.Index + 1);
+                patches.Add(p);
+                inside = true;
+            }
+            else if (t.StartsWith("[", StringComparison.Ordinal)) inside = false;
+            else if (p == null || !m.Success) continue;
+            else if (!inside) { if (m.Groups[1].Value == "address") p.At.Add(Regex.Match(m.Groups[2].Value, @"^\w*").Value.ToLowerInvariant()); }
+            else if (m.Groups[1].Value == "name") p.Name = Unquote(m.Groups[2].Value);
+            else if (m.Groups[1].Value == "desc") p.Desc = Unquote(m.Groups[2].Value);
+            else if (m.Groups[1].Value == "author") p.Author = Unquote(m.Groups[2].Value);
+            else if (m.Groups[1].Value == "is_enabled")
+            {
+                p.CanSwitch = Regex.IsMatch(m.Groups[2].Value, @"^(true|false)\b");
+                p.On = m.Groups[2].Value.StartsWith("true", StringComparison.Ordinal);
+            }
+        }
+        foreach (Patch a in patches)
+            foreach (Patch b in patches)
+                if (a != b && a.On && b.On && a.At.Exists(b.At.Contains)) a.Clash += (a.Clash == "" ? "" : ", ") + b.Name;
+        console = patches.FindAll(ForConsole);
+        console.AddRange(patches.FindAll(delegate(Patch q) { return !ForConsole(q); }));
+        return console;
+    }
+
+    static bool ForConsole(Patch p) { return p.Name.IndexOf("(console", StringComparison.OrdinalIgnoreCase) >= 0; }
+
+    public static byte[] Json(List<Patch> patches)
+    {
+        return Encoding.UTF8.GetBytes("[" + string.Join(",", patches.ConvertAll(delegate(Patch p)
+        {
+            return "{\"index\":" + p.Index + ",\"on\":" + (p.On ? "true" : "false") + ",\"fixed\":" + (p.CanSwitch ? "false" : "true") + ",\"name\":" + Phone.Quote(p.Name) +
+                ",\"desc\":" + Phone.Quote(p.Desc) + ",\"author\":" + Phone.Quote(p.Author) + ",\"clash\":" + Phone.Quote(p.Clash) + "}";
+        }).ToArray()) + "]");
+    }
+
+    // Turns the patch with this number on or off, and returns the patches of the changed file
+    public static List<Patch> Set(Xbdm x, string name, int index, bool on)
+    {
+        byte[] old = Read(x, name);
+        string text = old == null ? null : Change(Latin.GetString(old), index, on);
+        if (text == null) throw new PatchError(L.T("Nem sikerült, a fájl nem változott.", "It didn't work, the file was not changed."));
+        byte[] now = Latin.GetBytes(text);
+        Write(x, Folder + name, old, now);
+        return Parse(Encoding.UTF8.GetString(now));
+    }
+
+    public static readonly string Backup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenXBDM-Monitor-backup");
+
+    // Keeps the old content on the PC, reads the file back, and restores it if it isn't what was written.
+    // Old is NULL for a new file.
+    static void Write(Xbdm x, string path, byte[] old, byte[] now)
+    {
+        string copy = Path.Combine(Backup, path.Substring(path.LastIndexOf('\\') + 1)), problem = L.T("nem sikerült írni", "could not write");
+        try
+        {
+            Directory.CreateDirectory(Backup);
+            if (old != null) File.WriteAllBytes(copy, old);
+        }
+        catch (Exception e) { throw new PatchError(L.T("Nem tudtam menteni az eredetit a PC-re, ezért nem írtam semmit: ", "Could not keep a copy on the PC, so nothing was written: ") + e.Message); }
+        try
+        {
+            if (x.WriteFile(path, now))
+            {
+                byte[] check = x.ReadFile(path);
+                if (check != null && Latin.GetString(check) == Latin.GetString(now)) return;
+                problem = L.T("a konzolon más van, mint amit írtam", "the console has something else than what was written");
+            }
+            if (old != null) x.WriteFile(path, old);
+        }
+        catch (IOException e)
+        {
+            problem = e.Message;
+            x.Dispose();                             // a late answer would be taken for the next one's, so connect again
+        }
+        throw new PatchError(L.T("Hiba a fájl írásakor (", "Error while writing the file (") + problem + ")." +
+            (old == null ? "" : L.T(" Az eredeti a PC-n itt van: ", " The original is on the PC: ") + copy));
+    }
+
+    static string Change(string toml, int index, bool on)
+    {
+        string[] lines = toml.Split('\n');
+        int patch = -1;
+        bool inside = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string t = lines[i].Trim();
+            if (t.StartsWith("[[patch]]", StringComparison.Ordinal)) { patch++; inside = true; }
+            else if (t.StartsWith("[", StringComparison.Ordinal)) inside = false;
+            else if (inside && patch == index && Regex.IsMatch(lines[i], @"^\s*is_enabled\s*=\s*(true|false)\b"))
+            {
+                lines[i] = Regex.Replace(lines[i], @"^(\s*is_enabled\s*=\s*)(true|false)", "$1" + (on ? "true" : "false"));
+                return string.Join("\n", lines);
+            }
+        }
+        return null;
+    }
+
+    // --- the settings of XPatch360, in XPatch360.ini
+
+    public static readonly string[] Switches = { "notify", "log", "early_patch", "debug" };
+    public static readonly int[] LogSizes = { 32, 64, 128, 256, 512 };       // the same as in Aurora
+
+    // The content of a file in XPatch360's own folder, NULL if there is no such file yet
+    static byte[] ReadOwn(Xbdm x, string name)
+    {
+        List<string> dir = Names(x, Own);
+        if (dir == null) throw new PatchError(L.T("Nem találom az XPatch360 mappáját (Hdd:\\Patches\\XPatch360).", "Could not find the folder of XPatch360 (Hdd:\\Patches\\XPatch360)."));
+        if (!dir.Exists(delegate(string s) { return s.Equals(name, StringComparison.OrdinalIgnoreCase); })) return null;
+        byte[] b = x.ReadFile(Own + name);
+        if (b == null || Array.IndexOf(b, (byte)0) >= 0) throw new PatchError(L.T("Nem sikerült elolvasni: ", "Could not read ") + name);
+        return b;
+    }
+
+    // key -> value as the plugin understands it: 0 or 1, and the size for log_max_kb
+    static Dictionary<string, int> Values(string ini)
+    {
+        Dictionary<string, int> v = new Dictionary<string, int>();
+        v["notify"] = v["log"] = 1;                  // the plugin's own defaults
+        v["early_patch"] = v["debug"] = 0;
+        v["log_max_kb"] = 64;
+        foreach (string line in ini.Split('\n'))
+        {
+            Match m = Regex.Match(line, @"^\s*(\w+)\s*=\s*([^;\s]*)");
+            string key = m.Groups[1].Value.ToLowerInvariant(), value = m.Groups[2].Value;
+            int n;
+            if (!m.Success || !v.ContainsKey(key)) continue;
+            if (key != "log_max_kb") v[key] = Regex.IsMatch(value, "^(1|t|on)", RegexOptions.IgnoreCase) ? 1 : 0;
+            else if (int.TryParse(value, out n)) v[key] = Math.Max(8, Math.Min(n, 4096));
+        }
+        return v;
+    }
+
+    static byte[] ReadIni(Xbdm x)
+    {
+        byte[] b = ReadOwn(x, "XPatch360.ini");
+        if (b == null || b.Length == 0) throw new PatchError(L.T("Nincs meg az XPatch360.ini a konzolon. Az XPatch360 készíti el, amikor elindul.", "XPatch360.ini is not on the console. XPatch360 makes it when it starts."));
+        return b;
+    }
+
+    public static Dictionary<string, int> Settings(Xbdm x)
+    {
+        return Values(Latin.GetString(ReadIni(x)));
+    }
+
+    public static Dictionary<string, int> SetSetting(Xbdm x, string key, int value)
+    {
+        if (key == "log_max_kb" ? Array.IndexOf(LogSizes, value) < 0 : Array.IndexOf(Switches, key) < 0 || value != 0 && value != 1)
+            throw new PatchError(L.T("Ismeretlen beállítás.", "Unknown setting."));
+        byte[] old = ReadIni(x);
+        string ini = ChangeIni(Latin.GetString(old), key, value.ToString());
+        Write(x, Own + "XPatch360.ini", old, Latin.GetBytes(ini));
+        return Values(ini);
+    }
+
+    // Changes one value, the comment after it stays in its column
+    static string ChangeIni(string ini, string key, string value)
+    {
+        bool found = false;
+        ini = Regex.Replace(ini, @"(?im)^([ \t]*" + key + @"[ \t]*=[ \t]*)([^;\s]*)([ \t]*)", delegate(Match m)
+        {
+            found = true;
+            int width = m.Groups[2].Length + m.Groups[3].Length;
+            return m.Groups[1].Value + value + (m.Groups[3].Length == 0 ? "" : new string(' ', Math.Max(width - value.Length, 1)));
+        });
+        return found ? ini : ini + (ini.EndsWith("\n", StringComparison.Ordinal) ? "" : "\r\n") + key + " = " + value + "\r\n";
+    }
+
+    // Debug mode: the plugin dumps the code of the next game, then removes this line
+    public static void DumpNext(Xbdm x)
+    {
+        byte[] old = ReadOwn(x, "XPatch360.dump");
+        string text = old == null ? "" : Latin.GetString(old);
+        if (Regex.IsMatch(text, @"(?im)^\s*next code\s*$")) return;
+        Write(x, Own + "XPatch360.dump", old, Latin.GetBytes(text + (text == "" || text.EndsWith("\n", StringComparison.Ordinal) ? "" : "\r\n") + "next code\r\n"));
+    }
+
+    public static byte[] Json(Dictionary<string, int> settings)
+    {
+        List<string> pairs = new List<string>();
+        foreach (KeyValuePair<string, int> s in settings) pairs.Add("\"" + s.Key + "\":" + s.Value);
+        return Encoding.UTF8.GetBytes("{" + string.Join(",", pairs.ToArray()) + "}");
+    }
+}
+
+// The games in Aurora's library. XBDM can't read its database while Aurora has it open, but Aurora's own
+// FTP server can. The last list is kept on the PC for the time when a game runs instead of Aurora.
+static class Library
+{
+    static readonly string saved = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenXBDM-Monitor-games.txt");
+
+    // Title IDs, NULL if they can't be had. Folder is Aurora's, like \Device\Harddisk0\Partition1\Aurora\
+    public static List<string> Read(string host, string folder, out bool old)
+    {
+        old = false;
+        string temp = null;
+        try
+        {
+            byte[] db = Download(host, folder);
+            if (db != null)
+            {
+                temp = Path.GetTempFileName();
+                File.WriteAllBytes(temp, db);
+                List<string> ids = Query(temp);
+                if (ids != null) { File.WriteAllLines(saved, ids.ToArray()); return ids; }
+            }
+        }
+        catch (IOException) { }                      // no FTP: a game runs, or it is off in Aurora
+        catch (SocketException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (DllNotFoundException) { }             // before Windows 10
+        finally { if (temp != null) try { File.Delete(temp); } catch (IOException) { } }
+        old = true;
+        try { return File.Exists(saved) ? new List<string>(File.ReadAllLines(saved)) : null; }
+        catch (IOException) { return null; }
+    }
+
+    static TcpClient Connect(string host, int port)
+    {
+        TcpClient c = new TcpClient();
+        IAsyncResult r = c.BeginConnect(host, port, null, null);
+        if (!r.AsyncWaitHandle.WaitOne(2000)) { c.Close(); throw new IOException("FTP"); }
+        c.EndConnect(r);
+        c.ReceiveTimeout = c.SendTimeout = 5000;
+        return c;
+    }
+
+    static string Ask(StreamReader reader, Stream stream, string command)
+    {
+        if (command != null)
+        {
+            byte[] b = Encoding.ASCII.GetBytes(command + "\r\n");
+            stream.Write(b, 0, b.Length);
+        }
+        string s;
+        do { s = reader.ReadLine(); if (s == null) throw new IOException("FTP"); }
+        while (!Regex.IsMatch(s, "^[0-9]{3}( |$)"));  // "230-..." goes on in the next line
+        return s;
+    }
+
+    static byte[] Download(string host, string folder)
+    {
+        string path = Regex.Replace(folder, @"^(\\Device\\Harddisk0\\Partition1|Hdd:)\\", @"Hdd1\", RegexOptions.IgnoreCase);
+        path = Regex.Replace(path, @"^\\Device\\Mass(\d)\\", @"Usb$1\", RegexOptions.IgnoreCase);
+        if (path.StartsWith("\\")) return null;       // a drive that FTP doesn't have
+        foreach (string user in new string[] { "xboxftp", "xbox" })      // the usual ones of Aurora and FSD, also as the password
+            using (TcpClient c = Connect(host, 21))
+            {
+                Stream stream = c.GetStream();
+                StreamReader reader = new StreamReader(stream, Encoding.ASCII);
+                Ask(reader, stream, null);
+                string login = Ask(reader, stream, "USER " + user);
+                if (login[0] == '3') login = Ask(reader, stream, "PASS " + user);
+                if (login[0] != '2') continue;
+                Ask(reader, stream, "TYPE I");
+                Ask(reader, stream, "CWD /");
+                foreach (string part in (path + "Data\\Databases").Split('\\'))
+                    if (Ask(reader, stream, "CWD " + part)[0] != '2') return null;
+                Match m = Regex.Match(Ask(reader, stream, "PASV"), @"\d+,\d+,\d+,\d+,(\d+),(\d+)");
+                if (!m.Success) return null;
+                using (TcpClient d = Connect(host, int.Parse(m.Groups[1].Value) * 256 + int.Parse(m.Groups[2].Value)))
+                {
+                    if (Ask(reader, stream, "RETR content.db")[0] != '1') return null;
+                    MemoryStream all = new MemoryStream();
+                    d.GetStream().CopyTo(all);
+                    return Ask(reader, stream, null)[0] == '2' ? all.ToArray() : null;
+                }
+            }
+        return null;
+    }
+
+    // Windows has SQLite built in
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_open(byte[] file, out IntPtr db);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int length, out IntPtr query, IntPtr rest);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_step(IntPtr query);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_column_int(IntPtr query, int column);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_finalize(IntPtr query);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
+
+    static List<string> Query(string file)
+    {
+        List<string> ids = new List<string>();
+        IntPtr db, query = IntPtr.Zero;
+        int state = sqlite3_open(Encoding.UTF8.GetBytes(file + "\0"), out db);
+        if (state == 0) state = sqlite3_prepare_v2(db, Encoding.UTF8.GetBytes("SELECT DISTINCT TitleId FROM ContentItems\0"), -1, out query, IntPtr.Zero);
+        if (state == 0) while ((state = sqlite3_step(query)) == 100) ids.Add(sqlite3_column_int(query, 0).ToString("X8"));
+        sqlite3_finalize(query);
+        sqlite3_close(db);
+        return state == 101 ? ids : null;            // 101: read to the end
+    }
+}
+
+class PatchError : Exception { public PatchError(string s) : base(s) { } }
+
+// The page for the phone. The console is only asked by the monitor's own connection, this hands on
+// what the monitor already knows. Every request but the page and its icon needs the PIN, in a header
+// that other websites can't send.
+class Phone
+{
+    public const int Port = 8360;
+    public volatile string Json = "{}";              // written by the window's thread
+    public Func<string, byte[]> Order;               // path -> the answer, NULL if it can't be done now
+    volatile int modulesAt = Environment.TickCount - 60000;
+    TcpListener listener;
+    readonly object wrongPin = new object();
+
+    public bool On { get { return listener != null; } }
+
+    // The modules are only measured while the phone shows them, they load the console the most
+    public bool WantsModules { get { return On && Environment.TickCount - modulesAt < 5000; } }
+
+    public void Start()
+    {
+        TcpListener l = new TcpListener(IPAddress.Any, Port);
+        l.Start();
+        listener = l;
+        Thread t = new Thread(delegate()
+        {
+            for (;;)
+            {
+                TcpClient c;
+                try { c = l.AcceptTcpClient(); }
+                catch (SocketException) { return; }      // stopped
+                catch (InvalidOperationException) { return; }
+                ThreadPool.QueueUserWorkItem(delegate { Serve(c); });
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    public void Stop()
+    {
+        if (listener != null) listener.Stop();
+        listener = null;
+    }
+
+    public static string NewPin()
+    {
+        byte[] b = new byte[4];
+        using (System.Security.Cryptography.RandomNumberGenerator g = System.Security.Cryptography.RandomNumberGenerator.Create()) g.GetBytes(b);
+        return (BitConverter.ToUInt32(b, 0) % 1000000).ToString("000000");
+    }
+
+    // The addresses that the phone can reach: a card with a router, not the cable to the console
+    public static string Addresses()
+    {
+        List<string> all = new List<string>();
+        foreach (NetworkInterface card in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (card.OperationalStatus != OperationalStatus.Up || card.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            IPInterfaceProperties p = card.GetIPProperties();
+            bool router = false;
+            foreach (GatewayIPAddressInformation g in p.GatewayAddresses)
+                if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) router = true;
+            foreach (UnicastIPAddressInformation a in p.UnicastAddresses)
+                if (router && a.Address.AddressFamily == AddressFamily.InterNetwork) all.Add("http://" + a.Address + ":" + Port);
+        }
+        return all.Count == 0 ? L.T("A PC nincs wifin vagy routeren.", "The PC is not on a Wi-Fi or router.") : string.Join("\r\n", all.ToArray());
+    }
+
+    void Serve(TcpClient c)
+    {
+        try
+        {
+            using (c)
+            {
+                c.ReceiveTimeout = c.SendTimeout = 5000;
+                Stream stream = c.GetStream();
+                StringBuilder request = new StringBuilder();
+                while (request.Length < 8192 && !request.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    int b = stream.ReadByte();
+                    if (b < 0) return;
+                    request.Append((char)b);
+                }
+                string[] lines = request.ToString().Split(new string[] { "\r\n" }, StringSplitOptions.None), first = lines[0].Split(' ');
+                if (first.Length != 3) return;
+                string path = first[1], pin = "";
+                foreach (string h in lines)
+                    if (h.StartsWith("X-Pin:", StringComparison.OrdinalIgnoreCase)) pin = h.Substring(6).Trim();
+
+                if (first[0] == "GET" && path == "/") { Answer(stream, "200 OK", "text/html; charset=utf-8", Page()); return; }
+                if (first[0] == "GET" && path == "/icon.png") { Answer(stream, "200 OK", "image/png", Resource("phone.png")); return; }
+                if (pin != L.Pin)
+                {
+                    if (pin != "") lock (wrongPin) Thread.Sleep(1000);       // one guess a second, for all together
+                    Answer(stream, "403 Forbidden", "text/plain", new byte[0]);
+                    return;
+                }
+                if (path == "/data?modules") modulesAt = Environment.TickCount;
+                if (first[0] == "GET" && path.StartsWith("/data")) { Answer(stream, "200 OK", "application/json", Encoding.UTF8.GetBytes(Json)); return; }
+                byte[] answer;
+                try { answer = first[0] == "POST" ? Order(path) : null; }
+                catch (PatchError e) { Answer(stream, "500 Internal Server Error", "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(e.Message)); return; }
+                Answer(stream, answer == null ? "503 Service Unavailable" : "200 OK", path.StartsWith("/shot") ? "image/png" : "text/plain; charset=utf-8", answer ?? new byte[0]);
+            }
+        }
+        catch (IOException) { }                      // the phone went away
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }        // the window is already closed
+    }
+
+    static void Answer(Stream stream, string status, string type, byte[] body)
+    {
+        byte[] head = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length +
+            "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n");
+        stream.Write(head, 0, head.Length);
+        stream.Write(body, 0, body.Length);
+    }
+
+    // Its texts are written as {{Hungarian|English}}
+    static byte[] Page()
+    {
+        return Encoding.UTF8.GetBytes(Regex.Replace(Encoding.UTF8.GetString(Resource("phone.html")), @"\{\{(.*?)\|(.*?)\}\}", L.Hungarian ? "$1" : "$2"));
+    }
+
+    static byte[] Resource(string name)
+    {
+        using (Stream s = typeof(Phone).Assembly.GetManifestResourceStream(name))
+        using (MemoryStream m = new MemoryStream()) { s.CopyTo(m); return m.ToArray(); }
+    }
+
+    public static string Quote(string s)
+    {
+        StringBuilder b = new StringBuilder("\"");
+        foreach (char c in s)
+            if (c < 32 || c == '"' || c == '\\') b.Append("\\u" + ((int)c).ToString("x4")); else b.Append(c);
+        return b.Append('"').ToString();
+    }
+}
+
 class View : Control
 {
     protected readonly Data data;
@@ -501,9 +1215,9 @@ class InfoView : View
         float top = 58 + gap;
         Gauge(g, new RectangleF(0, top, third, 170), "CPU", data.Cpu, Look.Green, data.Cpu < 0 ? "" : L.T("6 szál átlaga", "average of 6 threads"));
         Gauge(g, new RectangleF(third + gap, top, third, 170), "GPU", data.Gpu, Look.Blue, data.Gpu < 0 ? "" : L.T("rajzolási idő", "time spent drawing"));
-        bool memory = data.TotalKb > 0 && data.FreeKb >= 0;
+        bool memory = data.Memory >= 0;
         Gauge(g, new RectangleF(2 * (third + gap), top, third, 170), L.T("MEMÓRIA", "MEMORY"),
-            memory ? (int)((data.TotalKb - data.FreeKb) * 100 / data.TotalKb) : -1, Look.Orange,
+            data.Memory, Look.Orange,
             memory ? (data.TotalKb - data.FreeKb) / 1024 + " / " + data.TotalKb / 1024 + L.T(" MB,  szabad: ", " MB,  free: ") + data.FreeKb / 1024 + " MB" : "");
 
         top += 170 + gap;
@@ -552,16 +1266,44 @@ class InfoView : View
 
 class GraphView : View
 {
-    public GraphView(Data d) : base(d) { }
+    readonly string[] names = { "CPU", "GPU", L.T("Memória", "Memory") };
+    static readonly Color[] colors = { Look.Green, Look.Blue, Look.Orange };
+    readonly Button[] shown = new Button[3];         // each turns its line on or off
+
+    public GraphView(Data d) : base(d)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            int line = i;
+            Button b = shown[i] = Look.Button("", 150);
+            b.Location = new Point(54 + i * 158, 12);
+            b.Click += delegate { L.Lines ^= 1 << line; Invalidate(); };
+            Controls.Add(b);
+        }
+    }
+
+    protected override void OnInvalidated(InvalidateEventArgs e)
+    {
+        base.OnInvalidated(e);
+        int[] now = { data.Cpu, data.Gpu, data.Memory };
+        for (int i = 0; i < 3; i++)
+        {
+            if (shown[i] == null) return;            // still being made
+            string text = names[i] + "  " + (now[i] < 0 ? "-" : now[i] + "%");
+            bool on = (L.Lines & 1 << i) != 0;
+            Color color = on ? colors[i] : Look.Dim, back = on ? Look.Track : Look.Back;
+            if (shown[i].Text != text) shown[i].Text = text;
+            if (shown[i].ForeColor != color) shown[i].ForeColor = color;
+            if (shown[i].BackColor != back) shown[i].BackColor = back;
+        }
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         Look.Round(g, Look.Card, new RectangleF(0, 0, Width, Height), 8);
-        RectangleF r = new RectangleF(54, 48, Width - 74, Height - 84);
-        Write(g, "CPU  " + (data.Cpu < 0 ? "-" : data.Cpu + "%"), Middle, Look.Green, new RectangleF(54, 10, 130, 28), StringAlignment.Near);
-        Write(g, "GPU  " + (data.Gpu < 0 ? "-" : data.Gpu + "%"), Middle, Look.Blue, new RectangleF(190, 10, 130, 28), StringAlignment.Near);
+        RectangleF r = new RectangleF(54, 64, Width - 74, Height - 100);
         using (Pen grid = new Pen(Look.Track))
             for (int i = 0; i <= 4; i++)
             {
@@ -570,8 +1312,8 @@ class GraphView : View
                 Write(g, 100 - i * 25 + "%", Small, Look.Dim, new RectangleF(4, y - 10, 44, 20), StringAlignment.Far);
             }
         Write(g, L.T("az utolsó kb. 5 perc", "about the last 5 minutes"), Small, Look.Dim, new RectangleF(r.X, r.Bottom + 8, r.Width, 20), StringAlignment.Far);
-        Line(g, r, data.CpuHistory, Look.Green);
-        Line(g, r, data.GpuHistory, Look.Blue);
+        List<int>[] lines = { data.CpuHistory, data.GpuHistory, data.MemoryHistory };
+        for (int i = 0; i < 3; i++) if ((L.Lines & 1 << i) != 0) Line(g, r, lines[i], colors[i]);
     }
 
     static void Line(Graphics g, RectangleF r, List<int> v, Color color)
@@ -586,7 +1328,7 @@ class GraphView : View
 
 class FpsGraph : View
 {
-    readonly List<double> fps = new List<double>();  // one a second
+    public readonly List<double> fps = new List<double>();  // one a second
 
     public FpsGraph(Data d) : base(d) { }
 
@@ -633,6 +1375,7 @@ class DarkList : ListView, System.Collections.IComparer
     protected override void OnColumnClick(ColumnClickEventArgs e)
     {
         long n;
+        if (HeaderStyle != ColumnHeaderStyle.Clickable) return;
         SortBy(e.Column, e.Column == sortColumn ? !descending : Items.Count > 0 && Number(Items[0].SubItems[e.Column].Text, out n));
         base.OnColumnClick(e);
     }
@@ -705,6 +1448,12 @@ class DarkList : ListView, System.Collections.IComparer
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        FitLast();
+    }
+
+    // Also after a change of the items: a scroll bar takes some of the width
+    public void FitLast()
+    {
         if (Columns.Count == 0) return;
         int used = 0;
         for (int i = 0; i < Columns.Count - 1; i++) used += Columns[i].Width;
@@ -721,9 +1470,11 @@ class DarkList : ListView, System.Collections.IComparer
     public void Fill(List<ListViewItem> items)
     {
         BeginUpdate();
+        Columns[Columns.Count - 1].Width = 20;       // or the new scroll bar makes one at the bottom too
         Items.Clear();
         Items.AddRange(items.ToArray());
         EndUpdate();
+        FitLast();
     }
 }
 
@@ -740,6 +1491,9 @@ class MainForm : Form
     readonly Button connect = Look.Button(L.T("Csatlakozás", "Connect"), 176);
     readonly Label state = new Label(), heading = new Label(), program = new Label(), shotNote = new Label();
     readonly Panel side = new Panel(), content = new Panel();
+    readonly Label other = new Label();              // beside the title of the first page
+    readonly View gauges, graph;
+    bool graphOn;
     readonly List<Button> menu = new List<Button>();
     readonly List<Control> pages = new List<Control>();
     readonly Button refresh = Look.Button(L.T("Frissítés", "Refresh"), 110), restart = Look.Button("Cold restart", 176),
@@ -761,6 +1515,24 @@ class MainForm : Form
     string lastRemark = "";                          // only for the worker thread
     readonly FpsLog fpsLog = new FpsLog();           // only for the worker thread
     volatile bool logging;
+    readonly Phone phone = new Phone();
+    string phoneModules = "[]";
+    readonly Button phoneOn = Look.Button("", 220);
+    readonly TextBox phoneText = new TextBox();
+    Button phoneMenu;
+    readonly TextBox patchSearch = new TextBox(), patchAbout = new TextBox();
+    readonly DarkList patchFiles = new DarkList(":24", L.T("Játék:196", "Game:196"), L.T("Frissítés:100", "Update:100")), patchList = new DarkList("Patch:300");
+    readonly Button patchSettings = Look.Button(L.T("XPatch360 beállításai", "XPatch360 settings"), 180),
+        dump = Look.Button(L.T("A következő játék kódjának mentése", "Dump the next game I start"), 240);
+    readonly Label patchNote = new Label();
+    readonly Panel settingsPanel = new Panel();
+    readonly CheckBox[] switches = new CheckBox[4];
+    readonly ComboBox logSize = new ComboBox();
+    List<PatchFile> files;                           // NULL until the list was read
+    string patchFile = "", patchCount = "", runningId = "";
+    readonly List<string> opened = new List<string>();     // title IDs whose files are shown
+    bool hasXPatch;                                  // else there is no page for its patches
+    bool filling, patchBusy;                         // filling: the program changes a list, not the user
     readonly Queue<Action<Xbdm>> jobs = new Queue<Action<Xbdm>>();
     Shot shot;
     Thread worker;
@@ -770,6 +1542,7 @@ class MainForm : Form
     List<Module> ranges;                             // only for the worker thread, like the next two
     string titleFile = "", titleName;                // titleName: NULL until it was asked
     readonly Dictionary<string, string> owners = new Dictionary<string, string>();   // thread -> module
+    const int ThreadsAt = 1, ModulesAt = 2, PatchesAt = 3;
     volatile int page;
     int lastRead;
     public bool Reopen;                              // closed only to change the language
@@ -785,7 +1558,7 @@ class MainForm : Form
         BackColor = Look.Back;
         ForeColor = Look.Text;
         ClientSize = new Size(980, 640);
-        MinimumSize = new Size(860, 660);
+        MinimumSize = new Size(860, 680);
         Look.Dark(this);
 
         side.Dock = DockStyle.Left;
@@ -793,7 +1566,14 @@ class MainForm : Form
         side.BackColor = Look.Side;
         content.Dock = DockStyle.Fill;
         content.Padding = new Padding(20, 60, 20, 20);
-        heading.SetBounds(18, 14, 260, 34);
+        heading.Location = new Point(18, 14);
+        heading.AutoSize = true;
+        heading.Click += delegate { if (page == 0) ShowGraph(!graphOn); };
+        other.AutoSize = true;
+        other.ForeColor = Look.Green;
+        other.Cursor = Cursors.Hand;
+        other.Click += delegate { ShowGraph(!graphOn); };
+        content.Controls.Add(other);
         heading.Font = new Font("Segoe UI Semibold", 15);
         content.Controls.Add(heading);
         program.SetBounds(content.Width - 440, 14, 420, 34);
@@ -802,6 +1582,8 @@ class MainForm : Form
         program.AutoEllipsis = true;
         program.Font = heading.Font;
         content.Controls.Add(program);
+        heading.BringToFront();
+        other.BringToFront();
         Controls.Add(content);
         Controls.Add(side);
 
@@ -817,22 +1599,30 @@ class MainForm : Form
         version.SetBounds(13, 42, 180, 16);
         side.Controls.Add(version);
 
-        AddPage(L.T("Konzol infó", "Console info"), new InfoView(data));
-        AddPage(L.T("Grafikon", "Graph"), new GraphView(data));
+        Panel info = new Panel();
+        gauges = new InfoView(data);
+        graph = new GraphView(data);
+        gauges.Dock = graph.Dock = DockStyle.Fill;
+        graph.Visible = false;
+        info.Controls.Add(gauges);
+        info.Controls.Add(graph);
+        AddPage(L.T("Konzol infó", "Console info"), info);
         AddPage(L.T("Szálak", "Threads"), threads);
         AddPage(L.T("Modulok", "Modules"), modules);
+        AddPage(L.T("Patchek", "Patches"), PatchPage());
         AddPage(L.T("Képernyőkép", "Screenshot"), ShotPage());
         AddPage(L.T("Extrák", "Extras"), ExtrasPage());
+        AddPage(L.T("Telefon", "Phone"), PhonePage());
 
         refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         refresh.Location = new Point(content.Width - 130, 14);
-        refresh.Click += delegate { ReadPage(); };
+        refresh.Click += delegate { if (page == PatchesAt) ReadFiles(true); else ReadPage(); };
         content.Controls.Add(refresh);
         refresh.BringToFront();
 
         Panel bottom = new Panel();
         bottom.Dock = DockStyle.Bottom;
-        bottom.Height = 272;
+        bottom.Height = 308;
         home.Location = new Point(12, 0);
         home.Click += delegate { Home(); };
         restart.Location = new Point(12, 40);
@@ -851,24 +1641,33 @@ class MainForm : Form
         connect.Click += delegate { if (worker == null) Start(); else stop = true; };
         state.SetBounds(10, 180, 184, 50);
         state.ForeColor = Look.Dim;
+        state.AutoEllipsis = true;
         state.Text = L.T("Nincs csatlakozva", "Not connected");
+        state.TextChanged += delegate { TellPhone(); };
         bottom.Controls.AddRange(new Control[] { home, restart, ip, address, connect, state });
+        phoneMenu = menu[menu.Count - 1];
+        phoneMenu.SetBounds(12, 230, 176, 30);
+        phoneMenu.TextAlign = ContentAlignment.MiddleCenter;
+        phoneMenu.Font = Font;
+        bottom.Controls.Add(phoneMenu);              // not a view of the console, so not in the menu
+        SetPhone();
         bottom.Controls.Add(Language("Magyar", true, 12));
         bottom.Controls.Add(Language("English", false, 102));
         side.Controls.Add(bottom);
 
         AcceptButton = connect;
         address.Text = L.Address;
-        FormClosing += delegate { stop = true; L.Save(); };
+        FormClosing += delegate { stop = true; phone.Stop(); L.Save(); };
         threads.SortBy(DarkList.CpuColumn, true);
         Open(0);
+        ShowXPatch(false);
         Online(false);
     }
 
     Button Language(string name, bool hungarian, int x)
     {
         Button b = Look.Button(name, 86);
-        b.SetBounds(x, 232, 86, 28);
+        b.SetBounds(x, 270, 86, 28);
         b.ForeColor = L.Hungarian == hungarian ? Look.Green : Look.Dim;
         b.Click += delegate
         {
@@ -890,6 +1689,7 @@ class MainForm : Form
         pages.Add(c);
         Button b = Look.Button("   " + name, 200);
         b.SetBounds(0, 60 + index * 42, 200, 42);
+        b.Name = name;
         b.TextAlign = ContentAlignment.MiddleLeft;
         b.Font = new Font("Segoe UI", 10);
         b.Click += delegate { Open(index); };
@@ -949,9 +1749,446 @@ class MainForm : Form
         return p;
     }
 
+    Control PhonePage()
+    {
+        Panel p = new Panel();
+        phoneOn.Location = new Point(0, 0);
+        phoneOn.Click += delegate { L.Phone = !phone.On; SetPhone(); L.Save(); };
+        phoneText.SetBounds(0, 50, 620, 400);
+        phoneText.Multiline = phoneText.ReadOnly = true;
+        phoneText.BorderStyle = BorderStyle.None;
+        phoneText.BackColor = Look.Back;
+        phoneText.ForeColor = Look.Text;
+        phoneText.Font = new Font("Segoe UI", 12);
+        p.Controls.Add(phoneOn);
+        p.Controls.Add(phoneText);
+        phone.Order = PhoneOrder;
+        return p;
+    }
+
+    void SetPhone()
+    {
+        phone.Stop();
+        string error = "";
+        if (L.Phone)
+        {
+            if (L.Pin == "") L.Pin = Phone.NewPin();
+            try { phone.Start(); }
+            catch (SocketException e) { error = L.T("Nem sikerült elindítani: ", "Could not start: ") + e.Message + "\r\n\r\n"; }
+        }
+        TellPhone();
+        phoneOn.Text = phone.On ? L.T("Telefonos oldal leállítása", "Stop the phone page") : L.T("Telefonos oldal indítása", "Start the phone page");
+        phoneOn.ForeColor = phone.On ? Look.Red : Look.Green;
+        phoneMenu.Text = phone.On ? L.T("Telefon: bekapcsolva", "Phone: on") : L.T("Telefon: kikapcsolva", "Phone: off");
+        phoneText.Text = !phone.On ? error + L.T("Bekapcsolva a telefonod böngészőjében is látod és vezérelheted a konzolt.", "Turn it on to see and control the console in your phone's browser too.") :
+            L.T("Cím a telefon böngészőjébe:", "Address for the phone's browser:") + "\r\n" + Phone.Addresses() + "\r\n\r\n" + L.T("PIN-kód:  ", "PIN code:  ") + L.Pin + "\r\n\r\n" +
+            L.T("A telefon legyen ugyanazon a wifin, mint a PC. Ha a Windows tűzfala kérdez, engedélyezd.\r\nIkon iPhone-on: Safariban Megosztás > Főképernyőhöz adás, webappként megnyitva.",
+                "The phone must be on the same Wi-Fi as the PC. If the Windows firewall asks, allow it.\r\nIcon on iPhone: in Safari, Share > Add to Home Screen, with Open as Web App on.") +
+            "\r\n\r\n" + L.T("Csak otthoni hálózaton használd, a kapcsolat nem titkosított.", "Only use it on your home network, the connection is not encrypted.");
+    }
+
+    // Runs on a thread of the phone page. NULL if it can't be done now.
+    byte[] PhoneOrder(string path)
+    {
+        byte[] done = new byte[0];
+        if (path == "/connect") { Ui(delegate { if (worker == null) Start(); }); return done; }
+        string order = path.Split('?')[0], value = path.IndexOf('?') < 0 ? "" : path.Substring(path.IndexOf('?') + 1);
+        if (order == "/note") { string text = Uri.UnescapeDataString(value); Ui(delegate { remark.Text = text.Length > 80 ? text.Substring(0, 80) : text; TellPhone(); }); return done; }
+        if (order == "/clear") { Ui(delegate { fpsList.Items.Clear(); fpsGraph.Clear(); TellPhone(); }); return done; }
+        if (path == "/fps?off") { Ui(delegate { Logging(false); }); return done; }
+        if (!data.Connected) return null;
+        if (path == "/fps?on") { Ui(delegate { Logging(true); }); return done; }
+        if (order == "/patches") return Wait(delegate(Xbdm x) { return Patches.ListJson(x, value == "fresh"); });
+        if (order == "/patch") return Wait(delegate(Xbdm x) { return Patches.Json(Patches.Open(x, Uri.UnescapeDataString(value))); });
+        if (path == "/settings") return Wait(delegate(Xbdm x) { return Patches.Json(Patches.Settings(x)); });
+        if (path == "/dump") return Wait(delegate(Xbdm x) { Patches.DumpNext(x); return done; });
+        string[] v = value.Split('&');
+        int number;
+        if (order == "/setting")                     // /setting?<key>&<value>
+            return v.Length != 2 || !int.TryParse(v[1], out number) ? null : Wait(delegate(Xbdm x) { return Patches.Json(Patches.SetSetting(x, v[0], number)); });
+        if (order == "/set")                         // /set?<number>&<on or off>&<file>
+            return v.Length != 3 || !int.TryParse(v[0], out number) || v[1] != "on" && v[1] != "off" ? null :
+                Wait(delegate(Xbdm x) { return Patches.Json(Patches.Set(x, Uri.UnescapeDataString(v[2]), number, v[1] == "on")); });
+        if (path == "/dashboard") { Do(delegate(Xbdm x) { x.Send("dashboard"); }); return done; }
+        if (path == "/restart") { Restart(); return done; }
+        if (path != "/shot" && path != "/shot?swap") return null;
+        return Wait(delegate(Xbdm x)
+        {
+            Shot s = Grab(x);
+            if (s == null) return null;
+            using (Bitmap b = s.ToBitmap(path == "/shot?swap"))
+            using (MemoryStream m = new MemoryStream()) { b.Save(m, ImageFormat.Png); return m.ToArray(); }
+        });
+    }
+
+    // Lets the thread that talks to the console do it, and waits for the answer
+    byte[] Wait(Func<Xbdm, byte[]> job)
+    {
+        byte[] answer = null;
+        PatchError error = null;
+        ManualResetEvent ready = new ManualResetEvent(false);
+        Do(delegate(Xbdm x)
+        {
+            try { answer = job(x); }
+            catch (PatchError e) { error = e; }
+            finally { ready.Set(); }
+        });
+        for (int i = 0; !ready.WaitOne(250); i++) if (i == 360 || !data.Connected) return null;     // the jobs are dropped with the connection
+        if (error != null) throw error;
+        return answer;
+    }
+
+    // What the phone page shows. Called on the window's thread, after every change.
+    void TellPhone()
+    {
+        if (!phone.On) return;
+        StringBuilder log = new StringBuilder();
+        for (int i = Math.Max(fpsList.Items.Count - 50, 0); i < fpsList.Items.Count; i++)
+        {
+            log.Append(log.Length == 0 ? "[" : ",[");
+            for (int c = 0; c < fpsList.Items[i].SubItems.Count; c++) log.Append((c == 0 ? "" : ",") + Phone.Quote(fpsList.Items[i].SubItems[c].Text));
+            log.Append("]");
+        }
+        phone.Json = "{\"lang\":\"" + (L.Hungarian ? "hu" : "en") + "\",\"connected\":" + (data.Connected ? "true" : "false") + ",\"xpatch\":" + (hasXPatch ? "true" : "false") + ",\"idle\":" + (worker == null ? "true" : "false") +
+            ",\"state\":" + Phone.Quote(state.Text) + ",\"name\":" + Phone.Quote(program.Text) + ",\"cpu\":" + data.Cpu + ",\"gpu\":" + data.Gpu +
+            ",\"hw\":[" + string.Join(",", data.Hw) + "],\"temps\":[" + string.Join(",", data.Temps) + "],\"totalKb\":" + data.TotalKb +
+            ",\"freeKb\":" + data.FreeKb + ",\"width\":" + data.Width + ",\"height\":" + data.Height +
+            ",\"modules\":" + phoneModules + ",\"logging\":" + (logging ? "true" : "false") + ",\"note\":" + Phone.Quote(remark.Text) + ",\"log\":[" + log + "],\"fps\":[" +
+            string.Join(",", fpsGraph.fps.ConvertAll(delegate(double v) { return v.ToString("0.0", CultureInfo.InvariantCulture); }).ToArray()) + "],\"cpuHistory\":[" + string.Join(",", data.CpuHistory) +
+            "],\"gpuHistory\":[" + string.Join(",", data.GpuHistory) + "]}";
+    }
+
+    // --- the patches and the settings of XPatch360
+
+    static CheckBox Check(string text, string about, int y, Control parent)
+    {
+        CheckBox c = new Switch();
+        c.Text = text;
+        c.AutoCheck = false;                         // changes when the console has it
+        c.Font = new Font("Segoe UI", 10);
+        c.SetBounds(0, y, 240, 24);
+        Label l = new Label();
+        l.Text = about;
+        l.ForeColor = Look.Dim;
+        l.SetBounds(39, y + 24, 200, 46);
+        parent.Resize += delegate { l.Width = parent.ClientSize.Width - 39; };
+        parent.Controls.Add(c);
+        parent.Controls.Add(l);
+        return c;
+    }
+
+    Control PatchPage()
+    {
+        Panel p = new Panel(), gap = new Panel(), bar = new Panel();
+        patchFiles.Dock = DockStyle.Left;
+        patchFiles.Width = 340;
+        gap.Dock = DockStyle.Left;
+        gap.Width = 12;
+        patchSearch.SetBounds(0, 20, 340, 24);
+        patchSearch.BorderStyle = BorderStyle.FixedSingle;
+        patchSearch.BackColor = Look.Card;
+        patchSearch.ForeColor = Look.Text;
+        patchSearch.TextChanged += delegate { ShowFiles(); };
+        patchSearch.Enter += delegate { AcceptButton = null; };    // Enter would disconnect
+        patchSearch.Leave += delegate { AcceptButton = connect; };
+        patchFiles.HeaderStyle = ColumnHeaderStyle.Nonclickable;   // the running game is first
+        patchFiles.MultiSelect = false;
+        patchFiles.ShowItemToolTips = true;          // long names are cut
+        patchFiles.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ClickFile(patchFiles.GetItemAt(e.X, e.Y)); };
+        patchFiles.KeyDown += delegate(object o, KeyEventArgs e)
+        {
+            if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) && patchFiles.SelectedItems.Count > 0) ClickFile(patchFiles.SelectedItems[0]);
+        };
+        patchFiles.Enter += delegate { AcceptButton = null; };
+        patchFiles.Leave += delegate { AcceptButton = connect; };
+
+        bar.Dock = DockStyle.Top;
+        bar.Height = 54;
+        patchSettings.Location = new Point(content.Width - 318, 14);
+        patchSettings.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        content.Controls.Add(patchSettings);
+        patchSettings.Click += delegate { if (settingsPanel.Visible) ShowSettings(false); else ReadSettings(); };
+        patchNote.SetBounds(352, 14, 200, 36);
+        patchNote.TextAlign = ContentAlignment.BottomLeft;
+        patchNote.AutoEllipsis = true;
+        patchNote.ForeColor = Look.Dim;
+        Label search = new Label();
+        search.Text = L.T("Keresés az összes játékban:", "Search in all games:");
+        search.ForeColor = Look.Dim;
+        search.SetBounds(0, 0, 300, 18);
+        bar.Controls.AddRange(new Control[] { patchSearch, patchNote, search });
+
+        patchList.OwnerDraw = false;                 // has no header to paint, but check boxes
+        patchList.HeaderStyle = ColumnHeaderStyle.None;
+        patchList.CheckBoxes = true;
+        patchList.MultiSelect = false;
+        patchList.ItemCheck += delegate(object o, ItemCheckEventArgs e)
+        {
+            if (filling) return;
+            bool on = e.NewValue == CheckState.Checked;
+            Patch patch = (Patch)patchList.Items[e.Index].Tag;
+            if (on == patch.On) return;              // Windows sets it by itself, not the user
+            e.NewValue = e.CurrentValue;             // changes when the console has it
+            string file = patchFile;
+            if (patchBusy || !patch.CanSwitch) return;
+            patchNote.Text = L.T("Mentés a konzolra...", "Saving to the console...");
+            AskConsole(delegate(Xbdm x) { return Patches.Set(x, file, patch.Index, on); }, delegate(List<Patch> now) { if (file == patchFile) ShowPatches(now); });
+        };
+        patchList.SelectedIndexChanged += delegate { ShowAbout(); };
+        patchAbout.Dock = DockStyle.Bottom;
+        patchAbout.Height = 130;
+        patchAbout.Multiline = patchAbout.ReadOnly = true;
+        patchAbout.ScrollBars = ScrollBars.Vertical;
+        patchAbout.BorderStyle = BorderStyle.None;
+        patchAbout.BackColor = Look.Back;
+        patchAbout.ForeColor = Look.Text;
+        Look.Dark(patchAbout);
+
+        settingsPanel.Dock = DockStyle.Fill;
+        settingsPanel.AutoScroll = true;
+        settingsPanel.Visible = false;
+        string[] texts = {
+            L.T("Értesítések", "Notifications"), L.T("Üzenet a képernyőn, amikor egy játék elindul.", "A message on the screen when a game starts."),
+            L.T("Teljes napló", "Full log"), L.T("Kikapcsolva csak a hibákat írja a naplóba.", "Off: only errors are written to the log."),
+            "Early patching", L.T("A játék első utasítása előtt patchel. Az „early patching required” jelölésű patchekhez kell.", "Patches before the game's first instruction. Needed for patches marked \"early patching required\"."),
+            L.T("Debug mód", "Debug mode"), L.T("Memóriamentés patchek készítéséhez.", "Memory dumps for making patches.") };
+        for (int i = 0; i < 4; i++)
+        {
+            string key = Patches.Switches[i];
+            CheckBox c = switches[i] = Check(texts[i * 2], texts[i * 2 + 1], i * 72, settingsPanel);
+            c.Click += delegate { Change(key, c.Checked ? 0 : 1); };
+        }
+        Label size = new Label();
+        size.Text = L.T("Napló mérete legfeljebb (KB):", "Largest log size (KB):");
+        size.SetBounds(0, 294, 178, 20);
+        logSize.SetBounds(178, 291, 64, 26);
+        logSize.DropDownStyle = ComboBoxStyle.DropDownList;
+        logSize.FlatStyle = FlatStyle.Flat;
+        logSize.BackColor = Look.Track;
+        logSize.ForeColor = Look.Text;
+        logSize.SelectedIndexChanged += delegate { if (!filling && logSize.SelectedItem != null) Change("log_max_kb", int.Parse(logSize.SelectedItem.ToString())); };
+        dump.Location = new Point(0, 334);
+        dump.Click += delegate
+        {
+            AskConsole(delegate(Xbdm x) { Patches.DumpNext(x); return true; },
+                delegate(bool ok) { patchNote.Text = L.T("A következő játék kódját elmenti, amit elindítasz.", "The code of the next game you start will be dumped."); });
+        };
+        settingsPanel.Controls.AddRange(new Control[] { size, logSize, dump });
+
+        p.Resize += delegate                         // a larger window gives the names more space
+        {
+            int w = Math.Max(340, Math.Min(p.Width * 42 / 100, 560));
+            patchFiles.Width = patchSearch.Width = w;
+            patchFiles.Columns[1].Width = w - 144;
+            patchFiles.FitLast();
+            patchNote.Left = w + 12;
+            patchNote.Width = bar.Width - patchNote.Left;
+        };
+        p.Controls.Add(settingsPanel);
+        p.Controls.Add(patchList);
+        p.Controls.Add(patchAbout);
+        p.Controls.Add(gap);
+        p.Controls.Add(patchFiles);
+        p.Controls.Add(bar);
+        return p;
+    }
+
+    // One question at a time to the thread that talks to the console. Done runs on the window's thread.
+    void AskConsole<T>(Func<Xbdm, T> job, Action<T> done)
+    {
+        if (patchBusy || !data.Connected) return;
+        patchBusy = true;
+        Do(delegate(Xbdm x)
+        {
+            T answer = default(T);
+            string error = null;
+            try { answer = job(x); }
+            catch (PatchError e) { error = e.Message; }
+            Ui(delegate
+            {
+                patchBusy = false;
+                if (error == null) { done(answer); return; }
+                patchNote.Text = error;
+                filling = true;
+                foreach (ListViewItem item in patchList.Items) item.Checked = ((Patch)item.Tag).On;
+                filling = false;
+                MessageBox.Show(this, error, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+        });
+    }
+
+    void ReadFiles(bool fresh)
+    {
+        if (patchBusy) return;
+        if (files == null || fresh) patchNote.Text = L.T("Lista olvasása...", "Reading the list...");
+        string id = "";
+        int from = 0;
+        AskConsole(delegate(Xbdm x) { return Patches.List(x, fresh, out id, out from); }, delegate(List<PatchFile> all)
+        {
+            bool same = files == all && runningId == id;
+            files = all;
+            runningId = id;
+            if (!same) ShowFiles();
+            if (settingsPanel.Visible) patchNote.Text = "";
+            else if (patchFile != "") patchNote.Text = patchCount;
+            else patchNote.Text = from == 0 ? L.T("Telepített játékok, amikhez van patch.", "Installed games that have patches.") : from == 3 ?
+                L.T("Telepített játékok, a legutóbb mentett lista. Új játék után az Aurorában, bekapcsolt FTP-vel frissíts.", "Installed games, the list saved last time. After adding a game, refresh in Aurora with FTP on.") : from == 1 ?
+                L.T("Az Aurora listáját nem értem el, letörölt játékok is lehetnek itt. Az Aurorában kapcsold be az FTP-t, és frissíts.", "Aurora's list is out of reach, deleted games may be here too. Turn on FTP in Aurora and refresh.") :
+                L.T("Az Aurora listáját nem értem el, ezeket az XPatch360 már látta futni.", "Aurora's list is out of reach, these are games XPatch360 has seen running.");
+        });
+    }
+
+    // One row for a game. More than one file opens under it, the only file of a game is opened at once.
+    void ShowFiles()
+    {
+        if (files == null) return;
+        string find = patchSearch.Text.Trim();
+        List<ListViewItem> items = new List<ListViewItem>();
+        foreach (bool now in new bool[] { true, false })
+            for (int i = 0, next; i < files.Count; i = next)       // the files of a game are beside each other
+            {
+                PatchFile f = files[i];
+                for (next = i + 1; next < files.Count && files[next].Id == f.Id; ) next++;
+                if (f.Id == runningId != now || !(find == "" ? now || f.Installed : (f.Title + " " + f.Id).IndexOf(find, StringComparison.CurrentCultureIgnoreCase) >= 0)) continue;
+                bool one = next == i + 1;
+                ListViewItem item = DarkList.Item(one ? f.File : f.Id, one ? "" : opened.Contains(f.Id) ? "▼" : "►", f.Title, one ? f.Label : next - i + L.T(" fájl", " files"));
+                item.ToolTipText = f.Title;
+                if (now) item.ForeColor = Look.Green;
+                items.Add(item);
+                if (!one && opened.Contains(f.Id)) items.AddRange(FileRows(f.Id));
+            }
+        patchFiles.Fill(items);
+        MarkFile();
+    }
+
+    List<ListViewItem> FileRows(string id)
+    {
+        return files.FindAll(delegate(PatchFile f) { return f.Id == id; }).ConvertAll(delegate(PatchFile f)
+        {
+            ListViewItem item = DarkList.Item(f.File, "", "      " + f.Label, "");
+            item.ToolTipText = f.Label;
+            return item;
+        });
+    }
+
+    void ClickFile(ListViewItem item)
+    {
+        if (item == null || files == null) return;
+        if (item.Name.Length > 8) { OpenPatchFile(item.Name); return; }    // else it is a title ID
+        List<ListViewItem> rows = FileRows(item.Name);
+        patchFiles.BeginUpdate();                    // only these rows change, so the list doesn't jump
+        patchFiles.Columns[2].Width = 20;            // FitLast sets it
+        if (opened.Remove(item.Name)) for (int i = 0; i < rows.Count; i++) patchFiles.Items.RemoveAt(item.Index + 1);
+        else
+        {
+            opened.Add(item.Name);
+            for (int i = 0; i < rows.Count; i++) patchFiles.Items.Insert(item.Index + 1 + i, rows[i]);
+        }
+        item.Text = opened.Contains(item.Name) ? "▼" : "►";
+        MarkFile();
+        patchFiles.EndUpdate();
+        patchFiles.FitLast();
+    }
+
+    // The open file keeps a color of its own, a selection fades when the list loses the focus
+    void MarkFile()
+    {
+        foreach (ListViewItem item in patchFiles.Items) item.BackColor = item.Name == patchFile ? Look.Track : Look.Card;
+    }
+
+    void OpenPatchFile(string file)
+    {
+        if (patchBusy) return;
+        patchNote.Text = L.T("Fájl olvasása...", "Reading the file...");
+        AskConsole(delegate(Xbdm x) { return Patches.Open(x, file); }, delegate(List<Patch> patches) { patchFile = file; MarkFile(); ShowSettings(false); ShowPatches(patches); });
+    }
+
+    void ShowPatches(List<Patch> patches)
+    {
+        int selected = patchList.SelectedIndices.Count == 0 ? -1 : patchList.SelectedIndices[0], on = 0;
+        List<ListViewItem> items = new List<ListViewItem>();
+        foreach (Patch p in patches)
+        {
+            ListViewItem item = new ListViewItem(p.Name);
+            item.Tag = p;
+            item.Checked = p.On;
+            if (p.Clash != "") item.ForeColor = Look.Orange;
+            if (p.On) on++;
+            items.Add(item);
+        }
+        filling = true;
+        patchList.Fill(items);
+        for (int i = 0; i < items.Count; i++) patchList.Items[i].Checked = patches[i].On;
+        if (selected >= 0 && selected < items.Count) patchList.Items[selected].Selected = true;
+        filling = false;
+        ShowAbout();
+        PatchFile open = files == null ? null : files.Find(delegate(PatchFile f) { return f.File == patchFile; });
+        patchCount = (open == null ? "" : open.Title + ", " + open.Label + ": ") + on + L.T(" bekapcsolva, összesen ", " on, ") + patches.Count + L.T(". A játék következő indításakor lép életbe.", " in total. Takes effect the next time the game starts.");
+        patchNote.Text = patchCount;
+    }
+
+    void ShowAbout()
+    {
+        if (filling) return;
+        Patch p = patchList.SelectedItems.Count == 0 ? null : (Patch)patchList.SelectedItems[0].Tag;
+        patchAbout.Text = p == null ? patchList.Items.Count == 0 ? "" : L.T("Kattints egy patchre a leírásához. A pipa kapcsolja ki vagy be.", "Click a patch for its description. The check box turns it on or off.") :
+            (p.Name + "\n" + (p.Clash == "" ? "" : L.T("Ütközik ezzel: ", "Conflicts with: ") + p.Clash + L.T(". Csak az egyik működhet.\n", ". Only one of them can work.\n")) +
+            p.Desc + (p.Author == "" ? "" : "\n" + p.Author)).Replace("\n", "\r\n");
+    }
+
+    void ReadSettings()
+    {
+        patchNote.Text = L.T("Beállítások olvasása...", "Reading the settings...");
+        AskConsole<Dictionary<string, int>>(Patches.Settings, delegate(Dictionary<string, int> s) { ShowSettings(true); FillSettings(s); });
+    }
+
+    void Change(string key, int value)
+    {
+        if (patchBusy) return;
+        patchNote.Text = L.T("Mentés a konzolra...", "Saving to the console...");
+        AskConsole(delegate(Xbdm x) { return Patches.SetSetting(x, key, value); }, FillSettings);
+    }
+
+    void FillSettings(Dictionary<string, int> s)
+    {
+        filling = true;
+        for (int i = 0; i < 4; i++) switches[i].Checked = s[Patches.Switches[i]] == 1;
+        logSize.Items.Clear();
+        foreach (int kb in Patches.LogSizes) logSize.Items.Add(kb.ToString());
+        if (!logSize.Items.Contains(s["log_max_kb"].ToString())) logSize.Items.Add(s["log_max_kb"].ToString());
+        logSize.SelectedItem = s["log_max_kb"].ToString();
+        dump.Visible = s["debug"] == 1;
+        filling = false;
+        patchNote.Text = L.T("A következő játékindítástól érvényes, a napló mérete a konzol indulásakor.", "Used from the next game start, the log size from the next boot.");
+    }
+
+    void ShowSettings(bool on)
+    {
+        settingsPanel.Visible = on;
+        patchList.Visible = patchAbout.Visible = !on;
+        patchSettings.ForeColor = on ? Look.Green : Look.Text;
+        if (!on) patchNote.Text = patchCount;
+    }
+
+    // After losing the console: what is on the page may be old
+    void ClearPatches()
+    {
+        patchBusy = false;
+        files = null;
+        patchFile = patchCount = patchNote.Text = "";
+        filling = true;
+        patchFiles.Items.Clear();
+        patchList.Items.Clear();
+        opened.Clear();
+        filling = false;
+        ShowAbout();
+        ShowSettings(false);
+    }
+
     void Logging(bool on)
     {
         logging = on;
+        TellPhone();
         logFps.Text = on ? L.T("FPS napló leállítása", "Stop FPS log") : L.T("FPS napló indítása", "Start FPS log");
         logFps.ForeColor = on ? Look.Red : Look.Green;
         fpsNote.Text = on ? L.T("Mérés...", "Measuring...") : L.T("20 másodpercenként ír egy sort.", "Writes a line every 20 seconds.");
@@ -995,7 +2232,7 @@ class MainForm : Form
         {
             if (!logging) return;
             fpsNote.Text = L.T("Mérés: ", "Measuring: ") + now;
-            fpsGraph.Add(fps);
+            if (fps > 0 || fpsGraph.fps.Count > 0) fpsGraph.Add(fps);     // the first answer has no frames yet
             if (line != null) fpsList.Items.Add(new ListViewItem(line)).EnsureVisible();
         });
     }
@@ -1026,10 +2263,7 @@ class MainForm : Form
             shotNote.Text = L.T("Készül...", "Working...");
             Do(delegate(Xbdm x)
             {
-                List<string> perf = x.Send("perfinfo");
-                Shot s = x.Screenshot();
-                int shown = perf == null ? 0 : (int)Xbdm.Number(perf[0], "width");
-                if (s != null && shown > s.Width - 32 && shown < s.Width) s.Shown = shown;
+                Shot s = Grab(x);
                 Ui(delegate { shot = s; ShowShot(); });
             });
         };
@@ -1053,6 +2287,15 @@ class MainForm : Form
         return p;
     }
 
+    static Shot Grab(Xbdm x)
+    {
+        List<string> perf = x.Send("perfinfo");
+        Shot s = x.Screenshot();
+        int shown = perf == null ? 0 : (int)Xbdm.Number(perf[0], "width");
+        if (s != null && shown > s.Width - 32 && shown < s.Width) s.Shown = shown;
+        return s;
+    }
+
     void ShowShot()
     {
         take.Enabled = data.Connected;
@@ -1068,17 +2311,55 @@ class MainForm : Form
         catch (IOException e) { shotNote.Text = L.T("Hiba: ", "Error: ") + e.Message; }
     }
 
+    // The page of XPatch360's patches is only in the menu if the console has it
+    void ShowXPatch(bool has)
+    {
+        hasXPatch = has;
+        int y = 60;
+        for (int i = 0; i < menu.Count; i++)
+        {
+            if (menu[i] == phoneMenu) continue;
+            menu[i].Visible = i != PatchesAt || has;
+            menu[i].Top = y;
+            if (i != PatchesAt || has) y += 42;
+        }
+        if (!has && page == PatchesAt) Open(0);
+        TellPhone();
+    }
+
+    // A click on the title of the first page changes between the gauges and the graph
+    void ShowGraph(bool on)
+    {
+        graphOn = on;
+        graph.Visible = on;
+        gauges.Visible = !on;
+        graph.Invalidate();
+        Title();
+    }
+
+    void Title()
+    {
+        heading.Text = page == 0 && graphOn ? L.T("Grafikon", "Graph") : menu[page].Name;
+        heading.Cursor = page == 0 ? Cursors.Hand : Cursors.Default;
+        other.Visible = page == 0;
+        other.Text = graphOn ? L.T("‹ mérők", "‹ gauges") : L.T("grafikon ›", "graph ›");
+        other.Location = new Point(heading.Right + 4, 24);
+        program.Left = other.Right + 10;
+        program.Width = content.Width - 20 - program.Left;
+    }
+
     void Open(int index)
     {
         page = index;
         for (int i = 0; i < pages.Count; i++)
         {
             pages[i].Visible = i == index;
-            menu[i].BackColor = i == index ? Look.Card : Look.Side;
+            menu[i].BackColor = i == index ? Look.Card : menu[i] == phoneMenu ? Look.Track : Look.Side;
             menu[i].ForeColor = i == index ? Look.Green : Look.Text;
         }
-        heading.Text = menu[index].Text.Trim();
-        refresh.Visible = index == 2 || index == 3;
+        Title();
+        patchSettings.Visible = index == PatchesAt;
+        refresh.Visible = index == ThreadsAt || index == ModulesAt || index == PatchesAt;
         program.Visible = index == 0;
         ReadPage();
     }
@@ -1086,10 +2367,11 @@ class MainForm : Form
     // The lists are only read when they are on the screen
     void ReadPage()
     {
-        if (!data.Connected || (page != 2 && page != 3)) return;
+        if (data.Connected && page == PatchesAt) ReadFiles(false);
+        if (!data.Connected || (page != ThreadsAt && page != ModulesAt)) return;
         refresh.Enabled = false;
         lastRead = Environment.TickCount;
-        bool wantThreads = page == 2;
+        bool wantThreads = page == ThreadsAt;
         Do(delegate(Xbdm x)
         {
             if (!Settled())
@@ -1122,6 +2404,11 @@ class MainForm : Form
     {
         if (MessageBox.Show(this, L.T("A konzol teljesen újraindul, a játék nem mentett állása elvész.\n\nMehet a cold restart?", "The console restarts fully and unsaved progress is lost.\n\nCold restart now?"),
             Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        Restart();
+    }
+
+    void Restart()
+    {
         Do(delegate(Xbdm x) { x.Send("magicboot cold"); throw new IOException(L.T("a konzol újraindul", "the console is restarting")); });
     }
 
@@ -1130,11 +2417,13 @@ class MainForm : Form
     void Online(bool on)
     {
         data.Connected = on;
+        ClearPatches();
+        patchSettings.Enabled = on;
         home.Enabled = restart.Enabled = refresh.Enabled = take.Enabled = on;
         if (on) { ReadPage(); return; }
         data.Clear();
         program.Text = "";
-        pages[page].Invalidate();
+        pages[page].Invalidate(true);
     }
 
     public void Start()
@@ -1145,6 +2434,7 @@ class MainForm : Form
         worker = new Thread(delegate() { Work(host); });
         worker.IsBackground = true;
         worker.Start();
+        TellPhone();
     }
 
     void Ui(MethodInvoker action)
@@ -1186,6 +2476,7 @@ class MainForm : Form
                     string found = host;
                     Ui(delegate { address.Text = L.Address = found; L.Save(); });
                     lock (jobs) jobs.Clear();
+                    Patches.Forget();
                     List<string> name = x.Send("dbgname");
                     Ui(delegate { state.Text = L.T("Csatlakozva: ", "Connected: ") + (name == null ? found : name[0]); Online(true); });
                     Session(x);
@@ -1200,14 +2491,14 @@ class MainForm : Form
                     end = L.T("Hiba: ", "Error: ") + e.Message;
                     break;
                 }
-                string why = e.Message;
+                string why = e is ObjectDisposedException || e is SocketException || e.InnerException is SocketException ? L.T("megszakadt a kapcsolat", "the connection was lost") : e.Message;
                 Ui(delegate { Online(false); state.Text = L.T("Újracsatlakozás...\n(", "Reconnecting...\n(") + why + ")"; });
                 lock (jobs) jobs.Clear();
                 Wait(30);
                 if (!stop) host = Xbdm.Find() ?? host;       // it can get another address after a restart
             }
         }
-        Ui(delegate { Online(false); state.Text = end; connect.Text = L.T("Csatlakozás", "Connect"); worker = null; });
+        Ui(delegate { Online(false); state.Text = end; connect.Text = L.T("Csatlakozás", "Connect"); worker = null; TellPhone(); });
     }
 
     void Session(Xbdm x)
@@ -1220,11 +2511,22 @@ class MainForm : Form
             List<string> info = x.Send("xbeinfo running");
             string title = (info == null ? null : Xbdm.Text(string.Join(" ", info.ToArray()), "name")) ?? "-";
             bool changed = last != null && title != last;
+            // looks again when another program starts: while the console boots, its disk may not be there yet
+            if (last == null || changed && !hasXPatch)
+            {
+                bool has = Patches.Installed(x);
+                Ui(delegate { ShowXPatch(has); });
+            }
             if (title != last) { ranges = null; owners.Clear(); changedAt = Environment.TickCount; titleName = null; }
             last = title;
             titleFile = title.Substring(title.LastIndexOf('\\') + 1);
-            Dictionary<string, int> load = !Settled() ? null : page == 2 ? ThreadLoad(x) : page == 3 ? ModuleLoad(x) : null;
-            bool ofThreads = page == 2;
+            if (titleFile.Equals("Aurora.xex", StringComparison.OrdinalIgnoreCase)) Patches.Aurora = title.Substring(0, title.Length - titleFile.Length);
+            int shown = page;                        // it can change meanwhile
+            bool ofThreads = shown == ThreadsAt, forPhone = phone.WantsModules;
+            Dictionary<string, int> byThread = Settled() && (ofThreads || shown == ModulesAt || forPhone) ? ThreadLoad(x) : null;
+            Dictionary<string, int> byModule = byThread != null && !ofThreads || byThread != null && forPhone ? ModuleLoad(x, byThread) : null;
+            Dictionary<string, int> load = ofThreads ? byThread : shown == ModulesAt ? byModule : null;
+            string modulesNow = forPhone && byModule != null ? ModulesJson(x, byModule) : "[]";
             if (titleName == null && Settled()) titleName = TitleName(x);
             string name = string.IsNullOrEmpty(titleName) ? ProgramName(title) : titleName;
             if (changed || !logging) fpsLog.Clear();
@@ -1235,10 +2537,12 @@ class MainForm : Form
                 program.Text = name;
                 data.HasPerf = perf != null;
                 if (perf != null) data.Set(perf[0]);
+                phoneModules = modulesNow;
+                TellPhone();
                 bool complete = load == null || (ofThreads ? threads : modules).SetCpu(load);
                 // another program has other threads and modules, and new ones can start any time
                 if (changed || !complete && refresh.Enabled && Environment.TickCount - lastRead > 5000) ReadPage();
-                pages[page].Invalidate();
+                pages[page].Invalidate(true);
             });
             if (readLater && Settled())
             {
@@ -1333,10 +2637,9 @@ class MainForm : Form
 
     // The threads of a module are the ones that start in it. What a plugin does in a hook, on the
     // game's thread, counts as the game's.
-    Dictionary<string, int> ModuleLoad(Xbdm x)
+    Dictionary<string, int> ModuleLoad(Xbdm x, Dictionary<string, int> byThread)
     {
-        Dictionary<string, int> load = new Dictionary<string, int>(), byThread = ThreadLoad(x);
-        if (byThread == null) return null;
+        Dictionary<string, int> load = new Dictionary<string, int>();
         foreach (KeyValuePair<string, int> t in byThread)
         {
             string owner;
@@ -1351,6 +2654,15 @@ class MainForm : Form
             if (owner != "") load[owner] = sum + t.Value;
         }
         return load;
+    }
+
+    // [name, CPU %, size in KB] of every module, the busiest first
+    string ModulesJson(Xbdm x, Dictionary<string, int> load)
+    {
+        List<Module> all = new List<Module>(Ranges(x));
+        Converter<Module, int> cpu = delegate(Module m) { int v; load.TryGetValue(m.Name, out v); return v; };
+        all.Sort(delegate(Module a, Module b) { int c = cpu(b).CompareTo(cpu(a)); return c != 0 ? c : b.Size.CompareTo(a.Size); });
+        return "[" + string.Join(",", all.ConvertAll(delegate(Module m) { return "[" + Phone.Quote(m.Name) + "," + cpu(m) + "," + m.Size / 1024 + "]"; }).ToArray()) + "]";
     }
 
     string ModuleOf(Xbdm x, string thread, string info)
@@ -1451,7 +2763,9 @@ class MainForm : Form
                 form.StartPosition = FormStartPosition.Manual;
                 form.Bounds = old.WindowState == FormWindowState.Normal ? old.Bounds : old.RestoreBounds;
                 form.WindowState = old.WindowState;
+                form.ShowXPatch(old.hasXPatch);
                 form.Open(old.page);
+                form.ShowGraph(old.graphOn);
             }
             if (args.Length > 0 || old != null && old.worker != null) form.Shown += delegate { form.Start(); };
             Application.Run(form);

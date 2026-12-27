@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="{{hu|en}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="XBDM Monitor">
+<meta name="theme-color" content="#181a1f">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" href="/icon.png">
+<title>XBDM Monitor</title>
+<style>
+:root { --back:#181a1f; --side:#111317; --card:#22252c; --track:#343842; --text:#e8eaee; --dim:#9aa0ad; --green:#7cc444; --blue:#4ea5f0; --orange:#f0a53c; --red:#ee6a62; color-scheme:dark }
+* { box-sizing:border-box }
+/* as a home screen app, iOS puts the menu too high by the status bar if the page doesn't fill the screen */
+html { min-height:calc(100vh + env(safe-area-inset-top)) }
+[hidden] { display:none !important }
+body { margin:0; background:var(--back); color:var(--text); font:16px/1.4 -apple-system, "Segoe UI", sans-serif; -webkit-tap-highlight-color:transparent;
+  padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 76px) calc(env(safe-area-inset-left) + 16px) }
+main, form { max-width:560px; margin:0 auto }
+section { display:grid; gap:12px }
+h1 { font-size:22px; margin:0 0 2px; overflow-wrap:anywhere }
+h2 { font-size:12px; font-weight:400; color:var(--dim); margin:0 0 8px; letter-spacing:.03em }
+#line { display:flex; justify-content:space-between; gap:12px; color:var(--dim); font-size:13px; margin:0 0 12px }
+#line p { margin:0; min-width:0; overflow-wrap:anywhere }
+#line .one { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#line span { flex:none }
+.card { background:var(--card); border-radius:12px; padding:12px 14px; min-width:0 }
+.note { color:var(--dim); font-size:13px; margin:6px 0 0 }
+.three { display:grid; grid-template-columns:repeat(3,1fr); gap:10px }
+.ring { position:relative; text-align:center }
+.ring svg { display:block; width:100%; max-width:130px; margin:auto }
+.ring circle { fill:none; stroke-width:9; stroke-linecap:round }
+.ring div { position:absolute; inset:0; display:flex; flex-direction:column; justify-content:center }
+.ring b { font-size:20px; font-variant-numeric:tabular-nums }
+.ring span, .temps span { font-size:12px; color:var(--dim) }
+.thread { display:grid; grid-template-columns:52px 1fr 46px; align-items:center; font-size:14px; height:26px }
+.thread b { font-weight:400; text-align:right; font-variant-numeric:tabular-nums }
+.bar { height:8px; border-radius:4px; background:var(--track); overflow:hidden }
+.bar i { display:block; height:100%; border-radius:4px }
+.temps { display:grid; grid-template-columns:repeat(4,1fr); text-align:center }
+.temps b { display:block; font-size:15px; white-space:nowrap }
+button, input { font:inherit; color:inherit; border:0; border-radius:10px; min-height:46px; padding:0 14px; background:var(--track) }
+button:active { opacity:.7 }
+button:disabled { opacity:.4 }
+.main { background:#467622; width:100% }
+.danger { color:var(--red) }
+.two { display:grid; grid-template-columns:1fr 1fr; gap:12px }
+.two button { padding:0 6px }
+canvas { display:block; width:100%; height:190px }
+.legend { float:right }
+#picture { width:100%; border-radius:8px; display:block }
+label { display:flex; align-items:center; gap:10px; min-height:44px }
+label input { width:22px; min-height:22px; accent-color:var(--green) }
+nav { position:fixed; left:0; right:0; bottom:0; display:flex; background:var(--side); padding:0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left) }
+nav button { flex:1; background:none; border-radius:0; min-height:58px; padding:6px 0 0; font-size:12px; color:var(--dim) }
+nav svg { display:block; width:24px; height:24px; margin:0 auto 1px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+.log { overflow-x:auto }
+table { border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; white-space:nowrap; width:100% }
+th { font-weight:400; font-size:12px; color:var(--dim); text-align:left }
+th, td { padding:5px 14px 5px 0 }
+.right { text-align:right }
+#modules td:first-child { white-space:normal; overflow-wrap:anywhere }
+#modulesBox th:last-child, #modulesBox td:last-child { padding-right:0 }
+.wide { width:100% }
+input[type=text], input[type=search] { width:100%; font-size:16px }
+input::placeholder { color:var(--dim) }
+.list { display:grid; gap:1px; border-radius:12px; overflow:hidden }
+.list button { border-radius:0; background:var(--card); text-align:left; width:100%; padding:10px 14px; min-height:48px }
+.list .file { padding-left:34px; background:#1d2026 }
+.list small { display:block; color:var(--dim) }
+.patch { grid-template-columns:1fr 52px; align-items:start; gap:4px 12px; background:var(--card); border-radius:12px; padding:12px 14px; display:grid }
+.patch b { overflow-wrap:anywhere }
+.patch p { grid-column:1 / -1; margin:0; color:var(--dim); font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
+.patch p.clash { color:var(--orange) }
+.switch { appearance:none; -webkit-appearance:none; width:52px; min-height:32px; height:32px; padding:0; border-radius:16px; background:var(--track); position:relative; margin:0 }
+.switch::after { content:""; position:absolute; left:3px; top:3px; width:26px; height:26px; border-radius:50%; background:#fff; transition:left .15s }
+.switch:checked { background:#5c9a2e }
+.switch:checked::after { left:23px }
+.switch:disabled { opacity:.4 }
+.graph { justify-content:space-between; font-size:12px; color:var(--dim); min-height:32px }
+.graph .switch { flex:none; width:52px }
+select { font:inherit; color:inherit; border:0; border-radius:10px; min-height:40px; padding:0 8px; background:var(--track) }
+#switches label:has(select) { grid-template-columns:1fr auto }
+nav button[aria-current=page] { color:var(--green); box-shadow:inset 0 2px var(--green) }
+form { display:grid; gap:12px; padding-top:18vh }
+form input { text-align:center; font-size:26px; letter-spacing:.2em; width:100% }
+@media (max-width:340px) { .ring b { font-size:16px } .ring span { font-size:10px } }
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>XBDM Monitor</h1>
+  <div id="loginNote">{{Írd be a PIN-kódot. A PC-n, a Monitor Telefon oldalán találod.|Type in the PIN code. It is on the PC, on the Phone page of the Monitor.}}</div>
+  <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" aria-label="{{PIN-kód|PIN code}}">
+  <button class="main">{{Belépés|Log in}}</button>
+</form>
+<main id="app" hidden>
+  <h1 id="name">-</h1>
+  <div id="line"><p id="state" role="status">{{Csatlakozás...|Connecting...}}</p><span id="size"></span></div>
+  <button id="connect" class="main" style="margin-bottom:12px" hidden>{{Csatlakozás a konzolhoz|Connect to the console}}</button>
+  <section id="p0">
+    <div class="card"><h2>{{TERHELÉS|LOAD}}</h2><div class="three" id="rings"></div><p class="note" id="memory"></p></div>
+    <div class="card"><h2>{{CPU SZÁLAK|CPU THREADS}}</h2><div id="threads"></div></div>
+    <div class="card"><label class="graph"><span>{{GRAFIKON, AZ UTOLSÓ KB. 5 PERC|GRAPH, ABOUT THE LAST 5 MINUTES}}</span><input type="checkbox" role="switch" class="switch" id="graphOn"></label>
+      <div id="graphBox"><h2><b style="color:var(--green)">CPU</b> &nbsp; <b style="color:var(--blue)">GPU</b></h2>
+      <canvas id="loadGraph" role="img" aria-label="{{CPU és GPU grafikon|CPU and GPU graph}}"></canvas></div></div>
+    <div class="card"><h2>{{HŐFOK|TEMPERATURE}}</h2><div class="temps" id="temps"></div></div>
+    <div class="two"><button id="home">{{Vissza a dashboardra|Back to dashboard}}</button><button id="restart" class="danger">Cold restart</button></div>
+    <div class="card"><h2>{{MI MENNYIT ESZIK|WHAT USES HOW MUCH}}</h2>
+      <button id="modulesOn" class="wide" aria-expanded="false">{{Modulok mérése|Measure modules}}</button>
+      <div id="modulesBox" hidden><p class="note" id="modulesNote"></p>
+        <table><thead><tr><th>{{Modul|Module}}<th class="right">CPU<th class="right">{{Méret|Size}}</thead><tbody id="modules"></tbody></table>
+        <p class="note">{{100% = egy teljes CPU-szál. Amit egy plugin a játék szálán végez, az a játéknál látszik. A méret a modul saját kódja, nem az összes memória, amit foglal.|100% = one full CPU thread. What a plugin does on the game's thread counts as the game's. The size is the module's own code, not all the memory it uses.}}</p></div></div>
+  </section>
+  <section id="p1" hidden>
+    <button id="log" class="main">{{FPS mérés indítása|Start FPS log}}</button>
+    <div class="card"><h2>FPS <b class="legend" id="fps" style="color:var(--green)">-</b></h2><canvas id="fpsGraph" role="img" aria-label="{{FPS grafikon|FPS graph}}"></canvas></div>
+    <input type="text" id="note" maxlength="80" placeholder="{{Megjegyzés a sorokhoz, pl. 630p be|Note for the lines, e.g. 630p on}}" aria-label="{{Megjegyzés a sorokhoz|Note for the lines}}">
+    <div class="card"><h2>{{20 MÁSODPERCENKÉNT EGY SOR|A LINE EVERY 20 SECONDS}}</h2><div class="log"><table>
+      <thead><tr><th>{{Idő|Time}}<th>{{Átlag|Average}}<th>1% low<th>Max<th>GPU<th>{{Szál|Thread}}<th>{{Megjegyzés|Note}}</thead><tbody id="rows"></tbody></table></div></div>
+    <p class="note">{{Akkor is mér, ha bezárod a telefont. Ugyanez látszik a PC-n az Extrák oldalon.|It goes on when you close the phone. The same is on the Extras page of the PC.}}</p>
+    <button id="clear">{{Napló törlése|Clear log}}</button>
+  </section>
+  <section id="p2" hidden>
+    <div id="games" class="card" style="background:none; padding:0">
+      <section>
+        <p class="note" id="gamesNote" style="margin:0"></p>
+        <button id="settingsOn">{{XPatch360 beállításai|XPatch360 settings}}</button>
+        <div id="top" class="list"></div>
+        <input type="search" id="search" placeholder="{{Keresés az összes játékban|Search in all games}}" aria-label="{{Keresés az összes játékban|Search in all games}}">
+        <div id="found" class="list"></div>
+        <button id="fresh">{{Lista frissítése|Refresh list}}</button>
+      </section>
+    </div>
+    <div id="file" hidden>
+      <section>
+        <button id="back">‹ {{Vissza a játékokhoz|Back to the games}}</button>
+        <div class="card"><b id="fileName"></b><p class="note" id="fileNote"></p></div>
+        <div id="patches" style="display:grid; gap:10px"></div>
+        <button id="home2">{{Vissza a dashboardra|Back to dashboard}}</button>
+      </section>
+    </div>
+    <div id="settings" hidden>
+      <section>
+        <button id="back2">‹ {{Vissza a játékokhoz|Back to the games}}</button>
+        <div class="card"><b>{{XPatch360 beállításai|XPatch360 settings}}</b><p class="note" id="settingsNote" role="status"></p></div>
+        <div id="switches" style="display:grid; gap:10px"></div>
+        <button id="dump" hidden>{{A következő játék kódjának mentése|Dump the next game I start}}</button>
+      </section>
+    </div>
+  </section>
+  <section id="p3" hidden>
+    <button id="take" class="main">{{Kép készítése|Take picture}}</button>
+    <label><input type="checkbox" id="swap">{{Piros/kék csere a következő képen|Swap red/blue in the next picture}}</label>
+    <p class="note" id="shotNote">{{A játék egy pillanatra megáll, amíg a kép átmegy.|The game stops for a moment while the picture is sent.}}</p>
+    <img id="picture" alt="{{Képernyőkép a konzolról|Screenshot of the console}}" hidden>
+  </section>
+  <nav>
+    <button><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18a9 9 0 1 1 14 0M12 13l4-4"/></svg>{{Konzol|Console}}</button>
+    <button><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h4l3-8 4 14 3-6h4"/></svg>FPS</button>
+    <button><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="17" cy="12" r="2"/></svg>{{Patchek|Patches}}</button>
+    <button><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3"/></svg>{{Kép|Picture}}</button></nav>
+</main>
+<script>
+const $ = id => document.getElementById(id), css = n => getComputedStyle(document.documentElement).getPropertyValue('--' + n)
+let pin = '', page = 0, timer, measure = false, data = null, busy = false
+try { pin = localStorage.pin || '' } catch {}
+
+for (const [name, color] of [['CPU', 'green'], ['GPU', 'blue'], ['{{Memória|Memory}}', 'orange']])
+  $('rings').insertAdjacentHTML('beforeend', `<div class="ring"><svg viewBox="0 0 100 100" aria-hidden="true"><g transform="rotate(135 50 50)">
+    <circle cx="50" cy="50" r="44" pathLength="100" stroke="var(--track)" stroke-dasharray="75 100"/>
+    <circle cx="50" cy="50" r="44" pathLength="100" stroke="var(--${color})"/></g></svg><div><b></b><span>${name}</span></div></div>`)
+for (let i = 0; i < 6; i++) $('threads').insertAdjacentHTML('beforeend', `<div class="thread"><span>{{Szál|CPU}} ${i}</span><div class="bar"><i></i></div><b></b></div>`)
+for (const n of ['CPU', 'GPU', 'eDRAM', '{{Alaplap|Board}}']) $('temps').insertAdjacentHTML('beforeend', `<div><span>${n}</span><b></b></div>`)
+
+async function ask(path, method) {
+  const r = await fetch(path, { method: method || 'GET', headers: { 'X-Pin': pin }, signal: AbortSignal.timeout(method ? 100000 : 8000) })
+  if (r.status === 403) { login(true); throw new Error('pin') }
+  return r
+}
+
+function login(note) {
+  clearTimeout(timer)
+  if (note && pin) $('loginNote').textContent = '{{Hibás PIN-kód. A PC-n, a Monitor Telefon oldalán találod.|Wrong PIN code. It is on the PC, on the Phone page of the Monitor.}}'
+  $('login').hidden = false
+  $('app').hidden = true
+}
+
+$('login').onsubmit = e => {
+  e.preventDefault()
+  pin = $('pin').value.trim()
+  $('pin').value = ''
+  start()
+}
+
+function start() {
+  if (!pin) return login()
+  $('login').hidden = true
+  $('app').hidden = false
+  poll()
+}
+
+async function poll() {
+  clearTimeout(timer)
+  if (document.hidden) return                // the console isn't measured for nobody
+  if (busy) return                           // the running one sets the next timer
+  busy = true
+  try {
+    const r = await ask(page === 0 && measure ? '/data?modules' : '/data')
+    data = await r.json()
+    if (data.lang !== document.documentElement.lang) return location.reload()
+    try { localStorage.pin = pin } catch {}
+    show()
+  } catch (e) {
+    if (e.message === 'pin') return
+    data = null
+    $('state').textContent = '{{A PC nem válaszol. Fut rajta a Monitor, és egy wifin vagytok?|The PC does not answer. Is the Monitor running, and are you on the same Wi-Fi?}}'
+    $('state').className = $('size').textContent = ''
+    enable(false)
+  } finally { busy = false }
+  clearTimeout(timer)
+  timer = setTimeout(poll, page === 1 ? 1000 : 2000)
+}
+
+function enable(on) { for (const id of ['home', 'home2', 'restart', 'take', 'fresh', 'settingsOn', 'dump']) $(id).disabled = !on || id === 'take' && $('take').dataset.busy }
+
+function show() {
+  const d = data, percent = v => v < 0 ? '-' : v + '%'
+  const name = d.connected ? d.name : 'XBDM Monitor'
+  if (page === 2 && d.connected && games && $('name').textContent !== name) loadGames()     // another game runs now
+  $('name').textContent = name
+  $('state').textContent = d.state
+  $('connect').hidden = !d.idle
+  enable(d.connected)
+  document.querySelectorAll('nav button')[2].hidden = !d.xpatch
+  if (!d.xpatch && page === 2) open(0)
+  $('log').disabled = !d.connected && !d.logging
+  const memory = d.totalKb > 0 && d.freeKb >= 0 ? Math.floor((d.totalKb - d.freeKb) * 100 / d.totalKb) : -1
+  ;[d.cpu, d.gpu, memory].forEach((v, i) => {
+    const ring = $('rings').children[i]
+    ring.querySelector('b').textContent = percent(v)
+    const c = ring.querySelectorAll('circle')[1]
+    c.style.visibility = v > 0 ? '' : 'hidden'
+    c.setAttribute('stroke-dasharray', Math.max(v, 0) * .75 + ' 100')
+  })
+  const mb = kb => Math.floor(kb / 1024)
+  $('memory').textContent = memory < 0 ? '' : `${mb(d.totalKb - d.freeKb)} / ${mb(d.totalKb)} MB, {{szabad|free}}: ${mb(d.freeKb)} MB`
+  d.hw.forEach((v, i) => {
+    const row = $('threads').children[i], bar = row.querySelector('i')
+    bar.style.width = Math.max(v, 0) + '%'
+    bar.style.background = `var(--${v >= 90 ? 'red' : v >= 70 ? 'orange' : 'green'})`
+    row.querySelector('b').textContent = percent(v)
+  })
+  d.temps.forEach((t, i) => {
+    const b = $('temps').children[i].querySelector('b')
+    b.textContent = t < 0 ? '-' : (t / 10).toFixed(1).replace('.', '{{,|.}}') + ' °C'
+    b.style.color = t >= 800 ? 'var(--red)' : ''
+  })
+  $('size').textContent = d.connected && d.width > 0 ? `${d.width} × ${d.height}` : ''
+  $('state').className = d.connected ? 'one' : ''   // a console can have a long name, but an error must be readable
+  if (page === 0 && measure) showModules()
+  if (page === 0 && $('graphOn').checked) draw($('loadGraph'), 100, [[d.cpuHistory, 'green'], [d.gpuHistory, 'blue']])
+  if (page === 2 && d.connected && !games) loadGames()
+  if (page !== 1) return
+  $('log').textContent = d.logging ? '{{FPS mérés leállítása|Stop FPS log}}' : '{{FPS mérés indítása|Start FPS log}}'
+  $('log').className = d.logging ? 'danger' : 'main'
+  $('fps').textContent = !d.logging || !d.fps.length ? '-' : d.fps.at(-1) === 0 ? '{{nincs új képkocka|no new frames}}' : Math.round(d.fps.at(-1))
+  const top = Math.max(0, ...d.fps), scale = top <= 32 ? 30 : top <= 63 ? 60 : 120
+  draw($('fpsGraph'), scale, [[d.fps, 'green']])
+  if (document.activeElement !== $('note')) $('note').value = d.note
+  $('rows').replaceChildren(...d.log.toReversed().map(l => {     // time, program, average, low, maximum, GPU, thread, note
+    const tr = document.createElement('tr')
+    for (const i of [0, 2, 3, 4, 5, 6, 7]) tr.insertCell().textContent = l[i]
+    return tr
+  }))
+}
+
+try { $('graphOn').checked = localStorage.graph !== 'off' } catch { $('graphOn').checked = true }
+$('graphBox').hidden = !$('graphOn').checked
+$('graphOn').onchange = () => {
+  $('graphBox').hidden = !$('graphOn').checked
+  try { localStorage.graph = $('graphOn').checked ? 'on' : 'off' } catch {}
+  if (data) show()
+}
+
+function showModules() {
+  $('modulesNote').textContent = data.modules.length ? '' : data.connected ? '{{Mérés... (játékváltás után kb. 5 másodperc)|Measuring... (about 5 seconds after a game change)}}' : '{{A konzol nincs csatlakoztatva.|The console is not connected.}}'
+  $('modules').replaceChildren(...data.modules.map(([name, cpu, kb]) => {
+    const tr = document.createElement('tr')
+    tr.insertCell().textContent = name
+    for (const v of [cpu + '%', kb < 1024 ? kb + ' KB' : (kb / 1024).toFixed(1).replace('.', '{{,|.}}') + ' MB']) {
+      const c = tr.insertCell()
+      c.textContent = v
+      c.className = 'right'
+    }
+    if (!cpu) tr.style.color = 'var(--dim)'
+    return tr
+  }))
+}
+$('modulesOn').onclick = () => {
+  measure = !measure
+  $('modulesOn').textContent = measure ? '{{Mérés leállítása|Stop measuring}}' : '{{Modulok mérése|Measure modules}}'
+  $('modulesOn').setAttribute('aria-expanded', measure)
+  $('modulesBox').hidden = !measure
+  if (measure && data) { data.modules = []; showModules() }
+  poll()
+}
+
+$('log').onclick = async () => { await order('/fps?' + (data && data.logging ? 'off' : 'on')); poll() }
+$('note').onchange = () => order('/note?' + encodeURIComponent($('note').value.trim()))
+$('clear').onclick = async () => { if (confirm('{{Törlöd az FPS naplót? A PC-ről is eltűnik.|Clear the FPS log? It is cleared on the PC too.}}')) { await order('/clear'); poll() } }
+
+// The patches of XPatch360. The names of the files are all the PC tells, a file is read when it is opened.
+let games = null, opened = '', loading = false, file = '', patches = [], values = null
+
+const element = (tag, content, name) => { const e = document.createElement(tag); e.textContent = content; if (name) e.className = name; return e }
+
+async function loadGames(fresh) {
+  if (loading) return
+  loading = true
+  $('gamesNote').textContent = '{{Lista olvasása...|Reading the list...}}'
+  try {
+    const r = await ask('/patches' + (fresh ? '?fresh' : ''), 'POST')
+    if (!r.ok) throw new Error(await r.text())
+    const j = await r.json(), all = new Map()
+    for (const [id, name, file, label, top] of j.files) {
+      if (!all.has(id)) all.set(id, { id, name, top, files: [] })
+      all.get(id).files.push({ file, label })
+    }
+    games = { all: [...all.values()], source: j.source, running: j.running }
+    showGames()
+  } catch (e) {
+    if (e.message !== 'pin') $('gamesNote').textContent = e.message || '{{Nem sikerült elolvasni a Hdd:\\Patches mappát.|Could not read the Hdd:\\Patches folder.}}'
+  } finally { loading = false }
+}
+
+// A game with several files opens under its name
+function rows(list, box) {
+  box.replaceChildren(...list.flatMap(g => {
+    const b = element('button', g.name), one = g.files.length === 1
+    b.append(element('small', (one ? g.files[0].label : g.files.length + ' {{fájl|files}}') + (g.id === games.running ? ', {{most fut|running now}}' : '')))
+    const open = f => openFile(f.file, g.name + ', ' + f.label)
+    if (!one) b.setAttribute('aria-expanded', g.id === opened)
+    b.onclick = () => { if (one) return open(g.files[0]); opened = opened === g.id ? '' : g.id; showGames() }
+    return one || g.id !== opened ? [b] : [b, ...g.files.map(f => {
+      const c = element('button', f.label, 'file')
+      c.onclick = () => open(f)
+      return c
+    })]
+  }))
+}
+
+function showGames() {
+  const top = games.all.filter(g => g.id === games.running || g.top)
+  top.sort((a, b) => (b.id === games.running) - (a.id === games.running))
+  $('gamesNote').textContent = !games.all.length ? '{{Nincs patch fájl a Hdd:\\Patches mappában.|There are no patch files in the Hdd:\\Patches folder.}}' : games.source === 0 ? '{{Telepített játékok, amikhez van patch:|Installed games that have patches:}}' :
+    games.source === 3 ? '{{Telepített játékok, a legutóbb mentett lista. Új játék után az Aurorában, bekapcsolt FTP-vel frissíts.|Installed games, the list saved last time. After adding a game, refresh in Aurora with FTP on.}}' :
+    games.source === 1 ? '{{Az Aurora listáját nem értem el, letörölt játékok is lehetnek itt. Az Aurorában kapcsold be az FTP-t, és frissíts.|Aurora\'s list is out of reach, deleted games may be here too. Turn on FTP in Aurora and refresh.}}' :
+    '{{Az Aurora listáját nem értem el, ezek azok, amiket az XPatch360 már látott futni:|Aurora\'s list is out of reach, these are games XPatch360 has seen running:}}'
+  rows(top, $('top'))
+  const q = $('search').value.trim().toLowerCase()
+  rows(q ? games.all.filter(g => (g.name + ' ' + g.id).toLowerCase().includes(q)).slice(0, 40) : [], $('found'))
+}
+$('search').oninput = () => { if (games) showGames() }
+$('fresh').onclick = () => loadGames(true)
+
+async function openFile(name, title) {
+  $('gamesNote').textContent = '{{Fájl olvasása...|Reading the file...}}'
+  try {
+    const r = await ask('/patch?' + encodeURIComponent(name), 'POST')
+    if (!r.ok) throw new Error()
+    patches = await r.json()
+  } catch (e) { if (e.message !== 'pin') { showGames(); alert('{{Nem sikerült elolvasni a fájlt.|Could not read the file.}}') } return }
+  file = name
+  $('fileName').textContent = title
+  view('file')
+  showFile()
+}
+
+function toggle(name, about, on, change) {
+  const box = element('label', '', 'patch'), s = element('input', '', 'switch')
+  s.type = 'checkbox'
+  s.setAttribute('role', 'switch')
+  s.checked = on
+  s.onchange = () => change(s.checked)
+  box.append(element('b', name), s, element('p', about))
+  return box
+}
+
+function showFile() {
+  const on = patches.filter(p => p.on).length, all = patches.length
+  $('fileNote').textContent = `{{${on} bekapcsolva, összesen ${all}. A játék következő indításakor lép életbe.|${on} on, ${all} in total. Takes effect the next time the game starts.}}`
+  $('patches').replaceChildren(...patches.map(p => {
+    const box = toggle(p.name, p.desc + (p.author ? '\n' + p.author : ''), p.on, on => set(p.index, on))
+    box.querySelector('input').disabled = p.fixed
+    if (p.clash) box.lastChild.before(element('p', `{{Ütközik ezzel: ${p.clash}. Csak az egyik működhet.|Conflicts with: ${p.clash}. Only one of them can work.}}`, 'clash'))
+    return box
+  }))
+}
+
+// The settings of XPatch360, read from its ini on the console every time they are opened
+const view = name => { for (const v of ['games', 'file', 'settings']) $(v).hidden = v !== name; scrollTo(0, 0) }
+
+async function settings(path) {
+  document.querySelectorAll('#settings input, #settings select').forEach(e => e.disabled = true)
+  $('settingsNote').textContent = path === '/settings' ? '{{Beállítások olvasása...|Reading the settings...}}' : '{{Mentés a konzolra...|Saving to the console...}}'
+  try {
+    const r = await ask(path, 'POST')
+    if (!r.ok) throw new Error(await r.text() || '{{A konzol nincs csatlakoztatva.|The console is not connected.}}')
+    values = await r.json()
+    $('settingsNote').textContent = '{{A következő játékindítástól érvényes.|Used from the next game start.}}'
+  } catch (e) {
+    if (e.message === 'pin') return
+    $('settingsNote').textContent = e.name === 'Error' ? e.message : '{{A PC nem válaszol.|The PC does not answer.}}'
+  }
+  if (!values) return
+  const row = (key, name, about) => toggle(name, about, values[key] === 1, on => settings('/setting?' + key + '&' + (on ? 1 : 0)))
+  const size = element('label', '', 'patch'), s = document.createElement('select')
+  size.append(element('b', '{{Napló mérete|Log size}}'), s, element('p', '{{Ha ennél nagyobb, a konzol indulásakor törli és újrakezdi.|A bigger log is deleted at boot and started again.}}'))
+  for (const kb of new Set([32, 64, 128, 256, 512, values.log_max_kb])) s.append(new Option(kb + ' KB', kb, false, kb === values.log_max_kb))
+  s.onchange = () => settings('/setting?log_max_kb&' + s.value)
+  $('switches').replaceChildren(
+    row('early_patch', 'Early patching', '{{A játék első utasítása előtt patchel. Az „early patching required” jelölésű patchekhez kell.|Patches before the game\'s first instruction. Needed for patches marked "early patching required".}}'),
+    row('notify', '{{Értesítések|Notifications}}', '{{Üzenet a képernyőn, amikor egy játék elindul.|A message on the screen when a game starts.}}'),
+    row('log', '{{Teljes napló|Full log}}', '{{Kikapcsolva csak a hibákat írja a naplóba.|Off: only errors are written to the log.}}'), size,
+    row('debug', '{{Debug mód|Debug mode}}', '{{Memóriamentés patchek készítéséhez.|Memory dumps for making patches.}}'))
+  $('dump').hidden = !values.debug
+}
+$('settingsOn').onclick = () => { values = null; $('switches').replaceChildren(); $('dump').hidden = true; view('settings'); settings('/settings') }
+$('dump').onclick = async () => {
+  try {
+    const r = await ask('/dump', 'POST')
+    $('settingsNote').textContent = r.ok ? '{{A következő játék kódját elmenti, amit elindítasz.|The code of the next game you start will be dumped.}}' : await r.text() || '{{A konzol nincs csatlakoztatva.|The console is not connected.}}'
+    scrollTo(0, 0)
+  } catch (e) { if (e.message !== 'pin') alert('{{A PC nem válaszol.|The PC does not answer.}}') }
+}
+
+async function set(index, on) {
+  document.querySelectorAll('.switch').forEach(s => s.disabled = true)
+  $('fileNote').textContent = '{{Mentés a konzolra...|Saving to the console...}}'
+  try {
+    const r = await ask(`/set?${index}&${on ? 'on' : 'off'}&${encodeURIComponent(file)}`, 'POST')
+    if (r.ok) patches = await r.json()
+    else alert(await r.text() || '{{Nem sikerült, a fájl nem változott.|It didn\'t work, the file was not changed.}}')
+  } catch (e) { if (e.message !== 'pin') alert('{{A PC nem válaszol. Nyisd meg újra a fájlt, hogy lásd, mi lett belőle.|The PC does not answer. Open the file again to see what happened to it.}}') }
+  showFile()
+}
+
+$('back').onclick = $('back2').onclick = () => { view('games'); if (games) showGames() }
+
+function draw(canvas, scale, lines) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = devicePixelRatio || 1, left = 32, g = canvas.getContext('2d')
+  canvas.width = w * dpr
+  canvas.height = h * dpr
+  g.scale(dpr, dpr)
+  g.font = '12px sans-serif'
+  g.textAlign = 'right'
+  const y = v => h - 8 - (h - 16) * Math.min(v / scale, 1)
+  for (const v of [0, scale / 2, scale]) {
+    g.fillStyle = css('dim')
+    g.fillText(v, left - 6, y(v) + 4)
+    g.fillStyle = css('track')
+    g.fillRect(left, y(v), w - left, 1)
+  }
+  for (const [values, color] of lines) {
+    g.strokeStyle = css(color)
+    g.lineWidth = 2
+    g.lineJoin = 'round'
+    g.beginPath()
+    values.forEach((v, i) => g.lineTo(w - (values.length - 1 - i) * (w - left) / 299, y(v)))
+    g.stroke()
+  }
+}
+
+function open(index) {
+  page = index
+  for (let i = 0; i < 4; i++) {
+    $('p' + i).hidden = i !== index
+    const b = document.querySelectorAll('nav button')[i]
+    i === index ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')
+  }
+  if (index === 2 && data && data.connected) loadGames()
+  scrollTo(0, 0)
+}
+document.querySelectorAll('nav button').forEach((b, i) => b.onclick = () => { open(i); poll() })
+
+async function order(path) {
+  try { if (!(await ask(path, 'POST')).ok) alert('{{A konzol nincs csatlakoztatva.|The console is not connected.}}') }
+  catch (e) { if (e.message !== 'pin') alert('{{A PC nem válaszol.|The PC does not answer.}}') }
+}
+$('connect').onclick = () => order('/connect')
+$('home').onclick = $('home2').onclick = () => { if (confirm('{{A futó játék bezárul, a nem mentett állás elvész.\n\nMehet vissza a dashboardra?|The running game closes and unsaved progress is lost.\n\nGo back to the dashboard?}}')) order('/dashboard') }
+$('restart').onclick = () => { if (confirm('{{A konzol teljesen újraindul, a játék nem mentett állása elvész.\n\nMehet a cold restart?|The console restarts fully and unsaved progress is lost.\n\nCold restart now?}}')) order('/restart') }
+
+$('take').onclick = async () => {
+  $('take').dataset.busy = 1
+  $('take').disabled = true
+  $('shotNote').textContent = '{{Készül...|Working...}}'
+  try {
+    const r = await ask('/shot' + ($('swap').checked ? '?swap' : ''), 'POST')
+    if (!r.ok) throw new Error()
+    const old = $('picture').src
+    $('picture').src = URL.createObjectURL(await r.blob())
+    if (old) URL.revokeObjectURL(old)
+    $('picture').hidden = false
+    $('shotNote').textContent = '{{Mentés: nyomd hosszan a képet, majd „Mentés a Fotókba”.|To save it, hold the picture, then "Save to Photos".}}'
+  } catch (e) { $('shotNote').textContent = '{{A konzol nem adott képet.|The console gave no picture.}}' }
+  delete $('take').dataset.busy
+  enable(data && data.connected)
+}
+
+document.onvisibilitychange = () => { if (!document.hidden && !$('app').hidden) poll() }
+open(0)
+start()
+</script>
+</body>
+</html>
